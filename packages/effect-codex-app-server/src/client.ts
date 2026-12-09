@@ -2,6 +2,7 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stdio from "effect/Stdio";
@@ -97,6 +98,276 @@ export const V2TurnStartParams = CodexSchema.V2TurnStartParams.pipe(
   }),
 );
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const decodeTurnCompletedStatus = Schema.decodeUnknownOption(
+  CodexSchema.V2TurnCompletedNotification__TurnStatus,
+);
+const decodeTurnCompletedItem = Schema.decodeUnknownOption(
+  CodexSchema.V2TurnCompletedNotification__ThreadItem,
+);
+const decodeTurnCompletedUserInput = Schema.decodeUnknownOption(
+  CodexSchema.V2TurnCompletedNotification__UserInput,
+);
+const decodeTurnCompletedMessagePhase = Schema.decodeUnknownOption(
+  CodexSchema.V2TurnCompletedNotification__MessagePhase,
+);
+const decodeTurnCompletedError = Schema.decodeUnknownOption(
+  CodexSchema.V2TurnCompletedNotification__TurnError,
+);
+const decodeTurnCompletedErrorInfo = Schema.decodeUnknownOption(
+  CodexSchema.V2TurnCompletedNotification__CodexErrorInfo,
+);
+const decodeTurnCompletedMisalignment = Schema.decodeUnknownOption(
+  CodexSchema.V2TurnCompletedNotification__MisalignmentErrorDetails,
+);
+const decodeTurnCompletedItemsView = Schema.decodeUnknownOption(
+  CodexSchema.V2TurnCompletedNotification__TurnItemsView,
+);
+const decodeErrorNotificationTurnError = Schema.decodeUnknownOption(
+  CodexSchema.V2ErrorNotification__TurnError,
+);
+const decodeErrorNotificationErrorInfo = Schema.decodeUnknownOption(
+  CodexSchema.V2ErrorNotification__CodexErrorInfo,
+);
+const decodeErrorNotificationMisalignment = Schema.decodeUnknownOption(
+  CodexSchema.V2ErrorNotification__MisalignmentErrorDetails,
+);
+
+const decodeOptionalFiniteInt = (value: unknown): number | null | undefined => {
+  if (value === null) return null;
+  if (typeof value === "number" && Number.isFinite(value)) return Math.trunc(value);
+  return undefined;
+};
+
+const extractErrorInfoFallbackKey = (value: unknown): string | undefined => {
+  if (typeof value === "string") return value;
+  if (isRecord(value)) {
+    const variantKey = Object.keys(value)[0];
+    return variantKey !== undefined && variantKey.length > 0 ? variantKey : undefined;
+  }
+  return undefined;
+};
+
+const normalizeLenientTurnStatus = (
+  rawStatus: unknown,
+  hasError: boolean,
+): CodexSchema.V2TurnCompletedNotification__TurnStatus => {
+  const strict = decodeTurnCompletedStatus(rawStatus);
+  if (Option.isSome(strict)) return strict.value;
+  if (isRecord(rawStatus)) {
+    const nested = decodeTurnCompletedStatus(rawStatus.type);
+    if (Option.isSome(nested)) return nested.value;
+  }
+  return hasError ? "failed" : "completed";
+};
+
+const decodeLenientTurnCompletedError = (
+  raw: unknown,
+): CodexSchema.V2TurnCompletedNotification__TurnError | null | undefined => {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  const strict = decodeTurnCompletedError(raw);
+  if (Option.isSome(strict)) return strict.value;
+  if (!isRecord(raw)) return undefined;
+
+  const additionalDetails =
+    typeof raw.additionalDetails === "string" || raw.additionalDetails === null
+      ? raw.additionalDetails
+      : undefined;
+
+  const strictInfo = decodeTurnCompletedErrorInfo(raw.codexErrorInfo);
+  const codexErrorInfo: CodexSchema.V2TurnCompletedNotification__CodexErrorInfo | null | undefined =
+    raw.codexErrorInfo === null
+      ? null
+      : Option.isSome(strictInfo)
+        ? strictInfo.value
+        : extractErrorInfoFallbackKey(raw.codexErrorInfo);
+
+  const strictMisalignment = decodeTurnCompletedMisalignment(raw.misalignment);
+  const misalignment =
+    raw.misalignment === null
+      ? null
+      : Option.isSome(strictMisalignment)
+        ? strictMisalignment.value
+        : undefined;
+
+  const message =
+    typeof raw.message === "string"
+      ? raw.message
+      : typeof additionalDetails === "string" && additionalDetails.length > 0
+        ? additionalDetails
+        : typeof codexErrorInfo === "string" && codexErrorInfo.length > 0
+          ? codexErrorInfo
+          : "Unknown Codex turn error";
+
+  return {
+    message,
+    ...(additionalDetails === undefined ? {} : { additionalDetails }),
+    ...(codexErrorInfo === undefined ? {} : { codexErrorInfo }),
+    ...(misalignment === undefined ? {} : { misalignment }),
+  };
+};
+
+const decodeLenientTurnCompletedItem = (
+  raw: unknown,
+): CodexSchema.V2TurnCompletedNotification__ThreadItem | undefined => {
+  const strict = decodeTurnCompletedItem(raw);
+  if (Option.isSome(strict)) return strict.value;
+  if (!isRecord(raw) || typeof raw.id !== "string") return undefined;
+
+  if (raw.type === "agentMessage" && typeof raw.text === "string") {
+    const strictPhase = decodeTurnCompletedMessagePhase(raw.phase);
+    const phase =
+      raw.phase === null ? null : Option.isSome(strictPhase) ? strictPhase.value : undefined;
+    return {
+      type: "agentMessage",
+      id: raw.id,
+      text: raw.text,
+      ...(phase === undefined ? {} : { phase }),
+    };
+  }
+
+  if (raw.type === "userMessage") {
+    const content: Array<CodexSchema.V2TurnCompletedNotification__UserInput> = [];
+    if (Array.isArray(raw.content)) {
+      for (const entry of raw.content) {
+        const decoded = decodeTurnCompletedUserInput(entry);
+        if (Option.isSome(decoded)) content.push(decoded.value);
+      }
+    }
+    return {
+      type: "userMessage",
+      id: raw.id,
+      content,
+    };
+  }
+
+  return undefined;
+};
+
+const decodeLenientTurnCompletedNotification = (
+  raw: unknown,
+): CodexSchema.V2TurnCompletedNotification | undefined => {
+  if (!isRecord(raw) || typeof raw.threadId !== "string" || !isRecord(raw.turn)) {
+    return undefined;
+  }
+  const rawTurn = raw.turn;
+  if (typeof rawTurn.id !== "string") {
+    return undefined;
+  }
+
+  const error = decodeLenientTurnCompletedError(rawTurn.error);
+  const status = normalizeLenientTurnStatus(rawTurn.status, error != null);
+  const items: Array<CodexSchema.V2TurnCompletedNotification__ThreadItem> = [];
+  if (Array.isArray(rawTurn.items)) {
+    for (const rawItem of rawTurn.items) {
+      const item = decodeLenientTurnCompletedItem(rawItem);
+      if (item !== undefined) items.push(item);
+    }
+  }
+
+  const completedAt = decodeOptionalFiniteInt(rawTurn.completedAt);
+  const startedAt = decodeOptionalFiniteInt(rawTurn.startedAt);
+  const durationMs = decodeOptionalFiniteInt(rawTurn.durationMs);
+  const strictItemsView = decodeTurnCompletedItemsView(rawTurn.itemsView);
+
+  return {
+    threadId: raw.threadId,
+    turn: {
+      id: rawTurn.id,
+      status,
+      items,
+      ...(error === undefined ? {} : { error }),
+      ...(completedAt === undefined ? {} : { completedAt }),
+      ...(startedAt === undefined ? {} : { startedAt }),
+      ...(durationMs === undefined ? {} : { durationMs }),
+      ...(Option.isSome(strictItemsView) ? { itemsView: strictItemsView.value } : {}),
+    },
+  };
+};
+
+const decodeLenientErrorNotification = (
+  raw: unknown,
+): CodexSchema.V2ErrorNotification | undefined => {
+  if (
+    !isRecord(raw) ||
+    typeof raw.threadId !== "string" ||
+    typeof raw.turnId !== "string" ||
+    !isRecord(raw.error)
+  ) {
+    return undefined;
+  }
+
+  const rawError = raw.error;
+  const strictError = decodeErrorNotificationTurnError(rawError);
+  let error: CodexSchema.V2ErrorNotification__TurnError;
+
+  if (Option.isSome(strictError)) {
+    error = strictError.value;
+  } else {
+    const additionalDetails =
+      typeof rawError.additionalDetails === "string" || rawError.additionalDetails === null
+        ? rawError.additionalDetails
+        : undefined;
+
+    const strictInfo = decodeErrorNotificationErrorInfo(rawError.codexErrorInfo);
+    const codexErrorInfo: CodexSchema.V2ErrorNotification__CodexErrorInfo | null | undefined =
+      rawError.codexErrorInfo === null
+        ? null
+        : Option.isSome(strictInfo)
+          ? strictInfo.value
+          : extractErrorInfoFallbackKey(rawError.codexErrorInfo);
+
+    const strictMisalignment = decodeErrorNotificationMisalignment(rawError.misalignment);
+    const misalignment =
+      rawError.misalignment === null
+        ? null
+        : Option.isSome(strictMisalignment)
+          ? strictMisalignment.value
+          : undefined;
+
+    const message =
+      typeof rawError.message === "string"
+        ? rawError.message
+        : typeof additionalDetails === "string" && additionalDetails.length > 0
+          ? additionalDetails
+          : typeof codexErrorInfo === "string" && codexErrorInfo.length > 0
+            ? codexErrorInfo
+            : undefined;
+
+    if (message === undefined) {
+      return undefined;
+    }
+
+    error = {
+      message,
+      ...(additionalDetails === undefined ? {} : { additionalDetails }),
+      ...(codexErrorInfo === undefined ? {} : { codexErrorInfo }),
+      ...(misalignment === undefined ? {} : { misalignment }),
+    };
+  }
+
+  return {
+    threadId: raw.threadId,
+    turnId: raw.turnId,
+    willRetry: typeof raw.willRetry === "boolean" ? raw.willRetry : false,
+    error,
+  };
+};
+
+const decodeLenientLifecycleNotification = (method: string, raw: unknown): unknown => {
+  switch (method) {
+    case "turn/completed":
+      return decodeLenientTurnCompletedNotification(raw);
+    case "error":
+      return decodeLenientErrorNotification(raw);
+    default:
+      return undefined;
+  }
+};
+
 export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make")(function* (
   stdio: Stdio.Stdio,
   options: CodexAppServerClientOptions = {},
@@ -154,17 +425,24 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
       >
     | undefined => CodexRpc.CLIENT_NOTIFICATION_PARAMS[method] as never;
 
-  // A notification the schema rejects has no reply to fail, so it is dropped.
-  // A Codex build that drifted from the generated schema repeats the bad shape
-  // on every frame, so each distinct failure is warned about once per client.
+  // Notifications rejected by the schema have no reply to fail; only lifecycle
+  // notifications (`turn/completed`, `error`) fall back to lenient extraction.
+  // Each distinct decode failure is warned about once per client.
   const warnedDecodeFailures = new Set<string>();
-  const warnUndecodableNotification = (error: CodexError.CodexAppServerProtocolParseError) => {
-    const key = `${error.method}\n${error.issueKinds?.join(",")}`;
+  const warnUndecodableNotification = (
+    error: CodexError.CodexAppServerProtocolParseError,
+    recovered = false,
+  ) => {
+    const key = `${error.method}\n${error.issueKinds?.join(",")}\n${recovered}`;
     if (warnedDecodeFailures.has(key)) {
       return Effect.void;
     }
     warnedDecodeFailures.add(key);
-    return Effect.logWarning("Dropped a Codex App Server notification that failed to decode").pipe(
+    return Effect.logWarning(
+      recovered
+        ? "Decoded a Codex App Server lifecycle notification using lenient fallback after strict schema decode failed"
+        : "Dropped a Codex App Server notification that failed to decode",
+    ).pipe(
       Effect.annotateLogs({
         operation: error.operation,
         ...(error.method === undefined ? {} : { method: error.method }),
@@ -173,6 +451,7 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
         ...(error.maximumPathDepth === undefined
           ? {}
           : { maximumPathDepth: error.maximumPathDepth }),
+        ...(recovered ? { fallback: true } : {}),
       }),
     );
   };
@@ -190,7 +469,16 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
 
     if (schema) {
       return decodeNotificationPayload(notification.method, schema, notification.params).pipe(
-        Effect.tapError(warnUndecodableNotification),
+        Effect.catch((error) => {
+          const fallback = decodeLenientLifecycleNotification(
+            notification.method,
+            notification.params,
+          );
+          if (fallback !== undefined) {
+            return warnUndecodableNotification(error, true).pipe(Effect.as(fallback));
+          }
+          return warnUndecodableNotification(error, false).pipe(Effect.andThen(Effect.fail(error)));
+        }),
         Effect.flatMap((decoded) =>
           Effect.forEach(handlers, (handler) => handler(decoded), { discard: true }),
         ),
