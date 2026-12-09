@@ -51,6 +51,7 @@ import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as Sink from "effect/Sink";
@@ -8783,6 +8784,576 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
+  it.effect.each([false, true] as const)(
+    "stops a native subagent still running after its parent turn completes (requestRuntimeRestart=%s)",
+    (requestRuntimeRestart) =>
+      Effect.gen(function* () {
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: `codex-stop-subagent-after-root-complete-${String(requestRuntimeRestart)}`,
+            entries: [
+              ...interruptSubagentCommandTranscript.entries.slice(0, rootInterruptIndex),
+              {
+                type: "emit_inbound",
+                label: "turn/completed/root",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: INTERRUPT_NATIVE_THREAD,
+                    turn: makeCodexReplayTurn({ id: INTERRUPT_NATIVE_TURN, status: "completed" }),
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "turn/interrupt/child",
+                frame: {
+                  id: 4,
+                  method: "turn/interrupt",
+                  params: {
+                    threadId: INTERRUPT_CHILD_NATIVE_THREAD,
+                    turnId: INTERRUPT_CHILD_NATIVE_TURN,
+                  },
+                },
+              },
+              { type: "emit_inbound", label: "turn/interrupt/child", frame: { id: 4, result: {} } },
+              {
+                type: "emit_inbound",
+                label: "turn/completed/child",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: INTERRUPT_CHILD_NATIVE_THREAD,
+                    turn: makeCodexReplayTurn({
+                      id: INTERRUPT_CHILD_NATIVE_TURN,
+                      status: "interrupted",
+                    }),
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "thread/backgroundTerminals/terminate/child",
+                frame: {
+                  id: 5,
+                  method: "thread/backgroundTerminals/terminate",
+                  params: { threadId: INTERRUPT_CHILD_NATIVE_THREAD, processId: "57682" },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "thread/backgroundTerminals/terminate/child",
+                frame: { id: 5, result: { terminated: true } },
+              },
+              { type: "runtime_exit", status: "success" },
+            ],
+          }),
+        );
+        const now = yield* DateTime.now;
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make(
+              `attempt-codex-stop-subagent-after-root-${String(requestRuntimeRestart)}`,
+            ),
+            text: INTERRUPT_PROMPT,
+          }),
+        );
+        yield* harness.awaitTerminal(1);
+        const rootTerminal = harness.terminalEvents()[0]!;
+        assert.equal(rootTerminal.status, "completed");
+        assert.isTrue(
+          yield* harness.runtime.hasPendingBackgroundWorkForThread!(harness.providerThread),
+        );
+        assert.isFalse(
+          yield* harness.runtime.hasPendingBackgroundWorkForThread!({
+            ...harness.providerThread,
+            id: ProviderThreadId.make("unrelated-provider-thread"),
+          }),
+        );
+
+        yield* harness.runtime.interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId: rootTerminal.providerTurnId,
+          ...(requestRuntimeRestart ? { requestRuntimeRestart: true } : {}),
+        });
+
+        const childTurnUpdates = harness.events.filter(
+          (
+            event,
+          ): event is Extract<
+            ProviderAdapter.ProviderAdapterV2Event,
+            { type: "provider_turn.updated" }
+          > =>
+            event.type === "provider_turn.updated" &&
+            event.providerTurn.nativeTurnRef?.nativeId === INTERRUPT_CHILD_NATIVE_TURN,
+        );
+        const childCommandUpdates = harness.events.filter(
+          (
+            event,
+          ): event is Extract<
+            ProviderAdapter.ProviderAdapterV2Event,
+            { type: "turn_item.updated" }
+          > =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "command_execution" &&
+            event.turnItem.nativeItemRef?.nativeId === INTERRUPT_CHILD_COMMAND_ITEM,
+        );
+        assert.equal(childTurnUpdates.at(-1)?.providerTurn.status, "interrupted");
+        assert.equal(childCommandUpdates.at(-1)?.turnItem.status, "interrupted");
+        assert.equal(harness.subagentUpdates().at(-1)?.subagent.status, "interrupted");
+        assert.lengthOf(harness.continuationRequests, 0);
+        assert.isFalse(yield* harness.hasPendingBackgroundWork);
+        assert.isFalse(
+          yield* harness.runtime.hasPendingBackgroundWorkForThread!(harness.providerThread),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "keeps hasPendingBackgroundWorkForThread true after root completes until a late subagent finishes",
+    () =>
+      Effect.gen(function* () {
+        const childTurnStartedIndex = interruptSubagentCommandTranscript.entries.findIndex(
+          (entry) => entry.type === "emit_inbound" && entry.label === "turn/started/child",
+        );
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "codex-thread-bg-work-active-subagent",
+            entries: [
+              ...interruptSubagentCommandTranscript.entries.slice(0, childTurnStartedIndex + 1),
+              {
+                type: "emit_inbound",
+                label: "turn/completed/root",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: INTERRUPT_NATIVE_THREAD,
+                    turn: makeCodexReplayTurn({ id: INTERRUPT_NATIVE_TURN, status: "completed" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "turn/completed/child",
+                afterMs: 120_000,
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: INTERRUPT_CHILD_NATIVE_THREAD,
+                    turn: makeCodexReplayTurn({
+                      id: INTERRUPT_CHILD_NATIVE_TURN,
+                      status: "completed",
+                    }),
+                  },
+                },
+              },
+              { type: "runtime_exit", status: "success" },
+            ],
+          }),
+        );
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-codex-thread-bg-work-active-subagent"),
+            text: INTERRUPT_PROMPT,
+          }),
+        );
+        yield* harness.awaitTerminal(1);
+        assert.equal(harness.terminalEvents()[0]?.status, "completed");
+        assert.isTrue(
+          yield* harness.runtime.hasPendingBackgroundWorkForThread!(harness.providerThread),
+        );
+        assert.isFalse(
+          yield* harness.runtime.hasPendingBackgroundWorkForThread!({
+            ...harness.providerThread,
+            id: ProviderThreadId.make("unrelated-provider-thread"),
+          }),
+        );
+
+        yield* TestClock.adjust("120 seconds");
+        yield* harness.until(
+          () => harness.subagentUpdates().at(-1)?.subagent.status === "completed",
+        );
+        assert.isFalse(
+          yield* harness.runtime.hasPendingBackgroundWorkForThread!(harness.providerThread),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "terminalizes a subagent card and unpins background work when stopped before its first turn starts",
+    () =>
+      Effect.gen(function* () {
+        const subagentRegisteredIndex = interruptSubagentCommandTranscript.entries.findIndex(
+          (entry) =>
+            entry.type === "emit_inbound" &&
+            entry.label === "item/completed/subAgentActivity-started",
+        );
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "codex-stop-during-subagent-spawn",
+            entries: [
+              ...interruptSubagentCommandTranscript.entries.slice(0, subagentRegisteredIndex + 1),
+              {
+                type: "expect_outbound",
+                label: "turn/interrupt/root",
+                frame: {
+                  id: 4,
+                  method: "turn/interrupt",
+                  params: {
+                    threadId: INTERRUPT_NATIVE_THREAD,
+                    turnId: INTERRUPT_NATIVE_TURN,
+                  },
+                },
+              },
+              { type: "emit_inbound", label: "turn/interrupt/root", frame: { id: 4, result: {} } },
+              {
+                type: "emit_inbound",
+                label: "turn/completed/root",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: INTERRUPT_NATIVE_THREAD,
+                    turn: makeCodexReplayTurn({ id: INTERRUPT_NATIVE_TURN, status: "interrupted" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "turn/started/child-after-stop",
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: INTERRUPT_CHILD_NATIVE_THREAD,
+                    turn: makeCodexReplayTurn({
+                      id: INTERRUPT_CHILD_NATIVE_TURN,
+                      status: "inProgress",
+                    }),
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "turn/interrupt/child-after-stop",
+                frame: {
+                  id: 5,
+                  method: "turn/interrupt",
+                  params: {
+                    threadId: INTERRUPT_CHILD_NATIVE_THREAD,
+                    turnId: INTERRUPT_CHILD_NATIVE_TURN,
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "turn/interrupt/child-after-stop",
+                frame: { id: 5, result: {} },
+              },
+              { type: "runtime_exit", status: "success" },
+            ],
+          }),
+        );
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-codex-stop-during-subagent-spawn"),
+            text: INTERRUPT_PROMPT,
+          }),
+        );
+        yield* harness.until(() => harness.subagentUpdates().at(-1)?.subagent.status === "running");
+        const providerTurnId = harness.events.find(
+          (
+            event,
+          ): event is Extract<
+            ProviderAdapter.ProviderAdapterV2Event,
+            { type: "provider_turn.updated" }
+          > => event.type === "provider_turn.updated" && event.threadId === harness.threadId,
+        )?.providerTurn.id;
+        assert.isDefined(providerTurnId);
+
+        yield* harness.runtime.interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId,
+        });
+        yield* harness.awaitTerminal(1);
+        yield* harness.until(() =>
+          harness.events.some(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "subagent" &&
+              event.turnItem.status === "interrupted",
+          ),
+        );
+
+        const subagent = harness.subagentUpdates().at(-1)!.subagent;
+        const subagentItems = harness.events.filter(
+          (
+            event,
+          ): event is Extract<
+            ProviderAdapter.ProviderAdapterV2Event,
+            { type: "turn_item.updated" }
+          > =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "subagent" &&
+            event.turnItem.subagentId === subagent.id,
+        );
+        const subagentNodes = harness.events.filter(
+          (
+            event,
+          ): event is Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "node.updated" }> =>
+            event.type === "node.updated" && event.node.id === subagent.id,
+        );
+        const childRootNodes = harness.events.filter(
+          (
+            event,
+          ): event is Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "node.updated" }> =>
+            event.type === "node.updated" &&
+            event.node.threadId === subagent.childThreadId &&
+            event.node.kind === "root_turn",
+        );
+        const subagentInterruptedIndex = harness.events.findIndex(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "subagent" &&
+            event.turnItem.subagentId === subagent.id &&
+            event.turnItem.status === "interrupted",
+        );
+        const rootTerminalIndex = harness.events.findIndex(
+          (event) => event.type === "turn.terminal",
+        );
+        assert.isAbove(subagentInterruptedIndex, -1);
+        assert.isAbove(rootTerminalIndex, subagentInterruptedIndex);
+        assert.strictEqual(
+          subagentItems.filter((event) => event.turnItem.status === "interrupted").length,
+          1,
+        );
+        assert.equal(subagentItems.at(-1)?.turnItem.status, "interrupted");
+        assert.equal(subagentNodes.at(-1)?.node.status, "interrupted");
+        assert.equal(childRootNodes.at(-1)?.node.status, "interrupted");
+        assert.isFalse(
+          harness.events.some(
+            (event) =>
+              event.type === "provider_turn.updated" &&
+              event.providerTurn.nativeTurnRef?.nativeId === INTERRUPT_CHILD_NATIVE_TURN,
+          ),
+        );
+        assert.isFalse(yield* harness.hasPendingBackgroundWork);
+        assert.isFalse(
+          yield* harness.runtime.hasPendingBackgroundWorkForThread!(harness.providerThread),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "tracks pendingInit subagents as pending background work and stops them after root completion",
+    () =>
+      Effect.gen(function* () {
+        const lateChildInterrupted = yield* Deferred.make<void>();
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "codex-pending-init-subagent-stop-after-root",
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId: INTERRUPT_NATIVE_THREAD,
+                nativeTurnId: INTERRUPT_NATIVE_TURN,
+                prompt: INTERRUPT_PROMPT,
+              }),
+              {
+                type: "emit_inbound",
+                label: "item/completed/spawnAgent-pendingInit",
+                frame: {
+                  method: "item/completed",
+                  params: {
+                    threadId: INTERRUPT_NATIVE_THREAD,
+                    turnId: INTERRUPT_NATIVE_TURN,
+                    item: {
+                      type: "collabAgentToolCall",
+                      id: "call-spawn-pending-init",
+                      tool: "spawnAgent",
+                      status: "completed",
+                      senderThreadId: INTERRUPT_NATIVE_THREAD,
+                      receiverThreadIds: [INTERRUPT_CHILD_NATIVE_THREAD],
+                      prompt: "Inspect background task",
+                      model: "gpt-5.4",
+                      reasoningEffort: "medium",
+                      agentsStates: {
+                        [INTERRUPT_CHILD_NATIVE_THREAD]: {
+                          status: "pendingInit",
+                          message: null,
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "turn/completed/root",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: INTERRUPT_NATIVE_THREAD,
+                    turn: makeCodexReplayTurn({ id: INTERRUPT_NATIVE_TURN, status: "completed" }),
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "turn/started/child-after-post-completion-stop",
+                afterMs: 1_000,
+                frame: {
+                  method: "turn/started",
+                  params: {
+                    threadId: INTERRUPT_CHILD_NATIVE_THREAD,
+                    turn: makeCodexReplayTurn({
+                      id: INTERRUPT_CHILD_NATIVE_TURN,
+                      status: "inProgress",
+                    }),
+                  },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "turn/interrupt/child-after-post-completion-stop",
+                frame: {
+                  id: 4,
+                  method: "turn/interrupt",
+                  params: {
+                    threadId: INTERRUPT_CHILD_NATIVE_THREAD,
+                    turnId: INTERRUPT_CHILD_NATIVE_TURN,
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "turn/interrupt/child-after-post-completion-stop",
+                frame: { id: 4, result: {} },
+              },
+              { type: "runtime_exit", status: "success" },
+            ],
+          }),
+          () => Effect.void,
+          (method, params) =>
+            method === "turn/interrupt" &&
+            typeof params === "object" &&
+            params !== null &&
+            Reflect.get(params, "turnId") === INTERRUPT_CHILD_NATIVE_TURN
+              ? Deferred.succeed(lateChildInterrupted, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+        );
+
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-codex-pending-init-subagent-stop-after-root"),
+            text: INTERRUPT_PROMPT,
+          }),
+        );
+        yield* harness.awaitTerminal(1);
+        yield* harness.until(() => harness.subagentUpdates().at(-1)?.subagent.status === "pending");
+
+        assert.isTrue(yield* harness.hasPendingBackgroundWork);
+        assert.isTrue(
+          yield* harness.runtime.hasPendingBackgroundWorkForThread!(harness.providerThread),
+        );
+
+        const providerTurnId = harness.events.find(
+          (
+            event,
+          ): event is Extract<
+            ProviderAdapter.ProviderAdapterV2Event,
+            { type: "provider_turn.updated" }
+          > => event.type === "provider_turn.updated" && event.threadId === harness.threadId,
+        )?.providerTurn.id;
+        assert.isDefined(providerTurnId);
+
+        yield* harness.runtime.interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId,
+        });
+        yield* harness.until(
+          () => harness.subagentUpdates().at(-1)?.subagent.status === "interrupted",
+        );
+        assert.isFalse(yield* harness.hasPendingBackgroundWork);
+        assert.isFalse(
+          yield* harness.runtime.hasPendingBackgroundWorkForThread!(harness.providerThread),
+        );
+
+        yield* TestClock.adjust("1 second");
+        yield* Deferred.await(lateChildInterrupted);
+        for (let tick = 0; tick < 5; tick++) yield* Effect.yieldNow;
+
+        const subagent = harness.subagentUpdates().at(-1)!.subagent;
+        assert.equal(subagent.status, "interrupted");
+        assert.strictEqual(
+          harness.events.filter(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "subagent" &&
+              event.turnItem.subagentId === subagent.id &&
+              event.turnItem.status === "interrupted",
+          ).length,
+          1,
+        );
+        assert.isFalse(
+          harness.events.some(
+            (event) =>
+              event.type === "provider_turn.updated" &&
+              event.providerTurn.nativeTurnRef?.nativeId === INTERRUPT_CHILD_NATIVE_TURN,
+          ),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   it.effect.each([
     // regression: #27773 a first-request 429 only notifies the reset-less premium limit
     {
@@ -12505,6 +13076,387 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             ["thread/goal/set", { threadId: nativeThreadId, status: "paused" }],
             ["turn/interrupt", { threadId: nativeThreadId, turnId: "orphan-goal-turn" }],
           ]);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+    );
+  });
+
+  describe("Codex serverRequest/resolved withdrawal", () => {
+    const nativeThreadId = "codex-resolved-request-thread";
+    const nativeTurnId = "codex-resolved-request-turn";
+    const prompt = "Run a guarded step.";
+    const commandApprovalInbound = (id: number): CodexReplay.CodexAppServerReplayEntry => ({
+      type: "emit_inbound",
+      label: "item/commandExecution/requestApproval",
+      frame: {
+        id,
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId: nativeThreadId,
+          turnId: nativeTurnId,
+          itemId: `exec-resolved-${id}`,
+          command: "curl https://example.com",
+          cwd: "/workspace",
+          startedAtMs: 0,
+          reason: "Needs approval",
+          networkApprovalContext: { host: "example.com", protocol: "https" },
+        },
+      },
+    });
+    const userInputInbound = (id: number): CodexReplay.CodexAppServerReplayEntry => ({
+      type: "emit_inbound",
+      label: "item/tool/requestUserInput",
+      frame: {
+        id,
+        method: "item/tool/requestUserInput",
+        params: {
+          threadId: nativeThreadId,
+          turnId: nativeTurnId,
+          itemId: `question-resolved-${id}`,
+          questions: [
+            {
+              id: "choice",
+              header: "Choice",
+              question: "Which path?",
+              options: [{ label: "A", description: "Option A" }],
+            },
+          ],
+        },
+      },
+    });
+
+    it.effect.each(["approval", "user_input"] as const)(
+      "cancels a waiting %s card when Codex sends serverRequest/resolved before a local answer",
+      (kind) =>
+        Effect.gen(function* () {
+          const harness = yield* makeCodexReplayHarness(
+            makeCodexReplayTranscript({
+              scenario: `codex-server-request-resolved-${kind}`,
+              entries: [
+                ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt }),
+                kind === "approval" ? commandApprovalInbound(0) : userInputInbound(0),
+                {
+                  type: "emit_inbound",
+                  label: "serverRequest/resolved",
+                  afterMs: 1_000,
+                  frame: {
+                    method: "serverRequest/resolved",
+                    params: { threadId: nativeThreadId, requestId: 0 },
+                  },
+                },
+                {
+                  type: "emit_inbound",
+                  label: "turn/completed",
+                  frame: {
+                    method: "turn/completed",
+                    params: {
+                      threadId: nativeThreadId,
+                      turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                    },
+                  },
+                },
+                { type: "runtime_exit", status: "success" },
+              ],
+            }),
+          );
+          yield* harness.runtime.startTurn(
+            makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make(`attempt-codex-resolved-${kind}`),
+              text: prompt,
+            }),
+          );
+          yield* harness.until(() =>
+            harness.events.some(
+              (event) =>
+                event.type === "runtime_request.updated" &&
+                event.runtimeRequest.status === "pending",
+            ),
+          );
+          const pendingRequest = harness.events.find(
+            (
+              event,
+            ): event is Extract<
+              ProviderAdapter.ProviderAdapterV2Event,
+              { type: "runtime_request.updated" }
+            > =>
+              event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+          )!.runtimeRequest;
+
+          yield* TestClock.adjust("1 second");
+          yield* harness.awaitTerminal(1);
+
+          const requestUpdates = harness.events.filter(
+            (
+              event,
+            ): event is Extract<
+              ProviderAdapter.ProviderAdapterV2Event,
+              { type: "runtime_request.updated" }
+            > =>
+              event.type === "runtime_request.updated" &&
+              event.runtimeRequest.id === pendingRequest.id,
+          );
+          const nodeUpdates = harness.events.filter(
+            (
+              event,
+            ): event is Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "node.updated" }> =>
+              event.type === "node.updated" && event.node.id === pendingRequest.nodeId,
+          );
+          const itemUpdates = harness.events.filter(
+            (
+              event,
+            ): event is Extract<
+              ProviderAdapter.ProviderAdapterV2Event,
+              { type: "turn_item.updated" }
+            > =>
+              event.type === "turn_item.updated" &&
+              (event.turnItem.type === "approval_request" ||
+                event.turnItem.type === "user_input_request") &&
+              event.turnItem.requestId === pendingRequest.id,
+          );
+
+          assert.equal(requestUpdates.at(-1)?.runtimeRequest.status, "cancelled");
+          assert.isNotNull(requestUpdates.at(-1)?.runtimeRequest.resolvedAt);
+          assert.equal(requestUpdates.at(-1)?.threadId, harness.threadId);
+          assert.equal(nodeUpdates.at(-1)?.node.status, "cancelled");
+          assert.isNotNull(nodeUpdates.at(-1)?.node.completedAt);
+          assert.equal(itemUpdates.at(-1)?.turnItem.status, "cancelled");
+          assert.isNotNull(itemUpdates.at(-1)?.turnItem.completedAt);
+
+          const lateAnswer = yield* harness.runtime
+            .respondToRuntimeRequest({
+              requestId: pendingRequest.id,
+              ...(kind === "approval" ? { decision: "accept" } : { answers: { choice: "A" } }),
+            })
+            .pipe(Effect.exit);
+          assert.isTrue(Exit.isFailure(lateAnswer));
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+    );
+
+    it.effect("does not emit cancelled when serverRequest/resolved follows a local answer", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "codex-server-request-resolved-after-local-answer",
+            entries: [
+              ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt }),
+              commandApprovalInbound(0),
+              {
+                type: "expect_outbound",
+                label: "item/commandExecution/requestApproval",
+                frame: { id: 0, result: { decision: "accept" } },
+              },
+              {
+                type: "emit_inbound",
+                label: "serverRequest/resolved",
+                frame: {
+                  method: "serverRequest/resolved",
+                  params: { threadId: nativeThreadId, requestId: 0 },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "turn/completed",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                  },
+                },
+              },
+              { type: "runtime_exit", status: "success" },
+            ],
+          }),
+        );
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-codex-resolved-after-local-answer"),
+            text: prompt,
+          }),
+        );
+        yield* harness.until(() =>
+          harness.events.some(
+            (event) =>
+              event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+          ),
+        );
+        const pendingRequest = harness.events.find(
+          (
+            event,
+          ): event is Extract<
+            ProviderAdapter.ProviderAdapterV2Event,
+            { type: "runtime_request.updated" }
+          > =>
+            event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+        )!.runtimeRequest;
+
+        yield* harness.runtime.respondToRuntimeRequest({
+          requestId: pendingRequest.id,
+          decision: "accept",
+        });
+        yield* harness.awaitTerminal(1);
+
+        assert.isFalse(
+          harness.events.some(
+            (event) =>
+              event.type === "runtime_request.updated" &&
+              event.runtimeRequest.id === pendingRequest.id &&
+              event.runtimeRequest.status === "cancelled",
+          ),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    );
+
+    it.effect("leaves pending runtime requests open for recovery on normal session shutdown", () =>
+      Effect.gen(function* () {
+        const sessionScope = yield* Scope.make();
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "codex-pending-request-normal-shutdown",
+            entries: [
+              ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt }),
+              commandApprovalInbound(0),
+            ],
+          }),
+        ).pipe(Scope.provide(sessionScope));
+
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-codex-pending-request-normal-shutdown"),
+            text: prompt,
+          }),
+        );
+        yield* harness.until(() =>
+          harness.events.some(
+            (event) =>
+              event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+          ),
+        );
+        yield* Scope.close(sessionScope, Exit.void);
+        const postCloseEvents: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        yield* harness.runtime.events.pipe(
+          Stream.runForEach((event) =>
+            Effect.sync(() => {
+              postCloseEvents.push(event);
+            }),
+          ),
+          Effect.forkScoped,
+        );
+        for (let tick = 0; tick < 5; tick++) yield* Effect.yieldNow;
+
+        assert.isFalse(
+          [...harness.events, ...postCloseEvents].some(
+            (event) =>
+              event.type === "runtime_request.updated" &&
+              event.runtimeRequest.status === "cancelled",
+          ),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    );
+
+    it.effect(
+      "leaves pending runtime requests open for recovery when the app-server exits unexpectedly",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* makeCodexReplayHarness(
+            makeCodexReplayTranscript({
+              scenario: "codex-pending-request-crash",
+              entries: [
+                ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt }),
+                commandApprovalInbound(0),
+                {
+                  type: "runtime_exit",
+                  status: "error",
+                  error: {
+                    code: "ProcessExit",
+                    message: "app-server crashed",
+                  },
+                },
+              ],
+            }),
+          );
+          const eventReader = yield* harness.runtime.events.pipe(
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+          yield* harness.runtime.startTurn(
+            makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-codex-pending-request-crash"),
+              text: prompt,
+            }),
+          );
+          yield* harness.until(() =>
+            harness.events.some(
+              (event) =>
+                event.type === "runtime_request.updated" &&
+                event.runtimeRequest.status === "pending",
+            ),
+          );
+          const readerExit = yield* Fiber.await(eventReader);
+          assert.isTrue(
+            Exit.isFailure(readerExit) &&
+              isProviderAdapterEventStreamError(Cause.squash(readerExit.cause)),
+          );
+          for (let tick = 0; tick < 10; tick++) yield* Effect.yieldNow;
+
+          assert.isFalse(
+            harness.events.some(
+              (event) =>
+                event.type === "runtime_request.updated" &&
+                event.runtimeRequest.status === "cancelled",
+            ),
+          );
         }).pipe(
           Effect.scoped,
           Effect.provide(

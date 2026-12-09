@@ -1621,6 +1621,7 @@ interface CodexSubagentThreadContext {
   readonly subagentNodeId: OrchestrationV2ExecutionNode["id"];
   readonly childRootNodeId: OrchestrationV2ExecutionNode["id"];
   readonly childThreadId: ThreadId;
+  readonly resumed: boolean;
   readonly nativeTurnIds: Set<string>;
   startedAt: DateTime.Utc;
   readonly turnItemId: OrchestrationV2TurnItem["id"];
@@ -1657,17 +1658,36 @@ const isDescendantCodexTurn = (
   return false;
 };
 
-const isSubagentOfProviderThread = (
-  candidate: ActiveCodexTurnContext,
+const isSubagentThreadDescendantOf = (
+  subagent: CodexSubagentThreadContext,
+  ancestor: ActiveCodexTurnContext,
+): boolean => {
+  let parent: ActiveCodexTurnContext | undefined = subagent.parentContext;
+  while (parent !== undefined) {
+    if (parent === ancestor) return true;
+    parent = parent.subagent?.parentContext;
+  }
+  return false;
+};
+
+const isSubagentThreadOfProviderThread = (
+  subagent: CodexSubagentThreadContext,
   providerThreadId: string,
 ): boolean => {
-  let parent = candidate.subagent?.parentContext;
+  let parent: ActiveCodexTurnContext | undefined = subagent.parentContext;
   while (parent !== undefined) {
     if (parent.providerThread.id === providerThreadId) return true;
     parent = parent.subagent?.parentContext;
   }
   return false;
 };
+
+const isSubagentOfProviderThread = (
+  candidate: ActiveCodexTurnContext,
+  providerThreadId: string,
+): boolean =>
+  candidate.subagent !== null &&
+  isSubagentThreadOfProviderThread(candidate.subagent, providerThreadId);
 
 interface PendingCodexSubagentTurnStarted {
   readonly nativeTurnId: string;
@@ -2320,6 +2340,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           settings: resolvedRuntime?.config ?? adapterOptions.settings,
           environment: resolvedRuntime?.environment ?? adapterOptions.environment,
         });
+        // Runs before client's LIFO scope finalizer closes requestHandlerScope during shutdown.
+        let closing = false;
+        yield* Scope.addFinalizer(
+          scope,
+          Effect.sync(() => {
+            closing = true;
+          }),
+        );
         const codexZone = codexTimeZone(resolvedRuntime?.environment ?? adapterOptions.environment);
         const additionalContextByThread = yield* Ref.make(
           new Map<string, NonNullable<CodexTurnStartParams["additionalContext"]>>(),
@@ -3683,6 +3711,78 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             });
           });
 
+        const interruptUnstartedSubagent =
+          /* Provider events include streaming deltas; avoid a span for each update. */
+          Effect.fnUntraced(function* (
+            subagent: CodexSubagentThreadContext,
+            completedAt: DateTime.Utc,
+          ) {
+            if (!isOrchestrationV2WorkActive(subagent.task.status)) return;
+            if (
+              !subagent.resumed &&
+              subagent.nativeTurnIds.size <= 1 &&
+              ((yield* Ref.get(nextProviderTurnOrdinals)).get(String(subagent.providerThread.id)) ??
+                0) === 0
+            ) {
+              yield* emitProviderEvent({
+                type: "node.updated",
+                driver: CODEX_PROVIDER,
+                node: {
+                  id: subagent.childRootNodeId,
+                  threadId: subagent.childThreadId,
+                  runId: null,
+                  parentNodeId: null,
+                  rootNodeId: subagent.childRootNodeId,
+                  kind: "root_turn",
+                  status: "interrupted",
+                  countsForRun: false,
+                  providerThreadId: subagent.providerThread.id,
+                  providerTurnId: null,
+                  nativeItemRef: subagent.task.nativeTaskRef,
+                  runtimeRequestId: null,
+                  checkpointScopeId: null,
+                  startedAt: subagent.startedAt,
+                  completedAt,
+                },
+              });
+            }
+            yield* emitProviderEvent({
+              type: "provider_thread.updated",
+              driver: CODEX_PROVIDER,
+              providerThread: {
+                ...subagent.providerThread,
+                status: "idle",
+                updatedAt: completedAt,
+              },
+            });
+            yield* emitProviderEvent({
+              type: "node.updated",
+              driver: CODEX_PROVIDER,
+              node: {
+                id: subagent.subagentNodeId,
+                threadId: subagent.parentContext.projectionThreadId,
+                runId: subagent.parentContext.projectionRunId,
+                parentNodeId: subagent.parentContext.itemParentNodeId,
+                rootNodeId: subagent.parentContext.rootNodeId,
+                kind: "subagent",
+                status: "interrupted",
+                countsForRun: false,
+                providerThreadId: subagent.providerThread.id,
+                providerTurnId: subagent.parentContext.providerTurnId,
+                nativeItemRef: subagent.task.nativeTaskRef,
+                runtimeRequestId: null,
+                checkpointScopeId: null,
+                startedAt: subagent.startedAt,
+                completedAt,
+              },
+            });
+            yield* emitSubagentTaskUpdate({
+              subagent,
+              status: "interrupted",
+              completedAt,
+            });
+          });
+
         const emitSubagentProviderTurnStarted =
           /* Provider events include streaming deltas; avoid a span for each update. */
           Effect.fnUntraced(function* (
@@ -3697,40 +3797,46 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const currentParent = yield* findActiveTurnByNativeThreadId(parentNativeThreadId);
             if (currentParent !== undefined) subagent.parentContext = currentParent;
             const terminalizedNativeTurns = yield* Ref.get(terminalizedNonCompletedNativeTurns);
+            let ancestorTerminalized = false;
             let ancestor: ActiveCodexTurnContext | undefined = subagent.parentContext;
             while (ancestor !== undefined) {
               if (terminalizedNativeTurns.has(ancestor.nativeTurnId)) {
-                const nativeThreadId = yield* getNativeThreadId(subagent.providerThread);
-                // Fork requests off the notification reader so it can read their responses.
-                yield* client
-                  .request("turn/interrupt", {
-                    threadId: nativeThreadId,
-                    turnId: turn.nativeTurnId,
-                  })
-                  .pipe(
-                    Effect.catch((cause) =>
-                      Effect.logWarning("orchestration-v2.codex-late-subagent-interrupt-failed", {
-                        nativeThreadId,
-                        nativeTurnId: turn.nativeTurnId,
-                        cause,
-                      }),
-                    ),
-                    Effect.timeoutOrElse({
-                      duration: "10 seconds",
-                      orElse: () =>
-                        Effect.logWarning(
-                          "orchestration-v2.codex-late-subagent-interrupt-timeout",
-                          {
-                            nativeThreadId,
-                            nativeTurnId: turn.nativeTurnId,
-                          },
-                        ),
-                    }),
-                    Effect.forkIn(scope),
-                  );
-                return;
+                ancestorTerminalized = true;
+                break;
               }
               ancestor = ancestor.subagent?.parentContext;
+            }
+            if (
+              ancestorTerminalized ||
+              (subagent.nativeTurnIds.size === 1 && subagent.task.status === "interrupted")
+            ) {
+              const nativeThreadId = yield* getNativeThreadId(subagent.providerThread);
+              // Fork requests off the notification reader so it can read their responses.
+              yield* client
+                .request("turn/interrupt", {
+                  threadId: nativeThreadId,
+                  turnId: turn.nativeTurnId,
+                })
+                .pipe(
+                  Effect.catch((cause) =>
+                    Effect.logWarning("orchestration-v2.codex-late-subagent-interrupt-failed", {
+                      nativeThreadId,
+                      nativeTurnId: turn.nativeTurnId,
+                      cause,
+                    }),
+                  ),
+                  Effect.timeoutOrElse({
+                    duration: "10 seconds",
+                    orElse: () =>
+                      Effect.logWarning("orchestration-v2.codex-late-subagent-interrupt-timeout", {
+                        nativeThreadId,
+                        nativeTurnId: turn.nativeTurnId,
+                      }),
+                  }),
+                  Effect.forkIn(scope),
+                );
+              yield* interruptUnstartedSubagent(subagent, yield* DateTime.now);
+              return;
             }
             const providerTurnId = idAllocator.derive.providerTurn({
               driver: CODEX_PROVIDER,
@@ -4036,6 +4142,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               subagentNodeId,
               childRootNodeId,
               childThreadId,
+              resumed: input.resumed === true,
               nativeTurnIds: new Set<string>(),
               startedAt: now,
               turnItemId: idAllocator.derive.turnItemFromProviderItem({
@@ -6709,6 +6816,89 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }).pipe(Effect.orDie, turnTerminalizationPermit.withPermits(1)),
         );
 
+        // Codex settles pending requests itself via serverRequest/resolved when
+        // their turn ends or another client answers them, interrupting this fiber.
+        // Close the waiting card unless already answered locally or shutting down.
+        const cancelWithdrawnRequest = Effect.fnUntraced(function* (artifacts: {
+          readonly node: OrchestrationV2ExecutionNode;
+          readonly request: OrchestrationV2RuntimeRequest;
+          readonly turnItem: OrchestrationV2TurnItem;
+        }) {
+          const now = yield* DateTime.now;
+          yield* emitProviderEvent({
+            type: "runtime_request.updated",
+            driver: CODEX_PROVIDER,
+            threadId: artifacts.node.threadId,
+            runtimeRequest: { ...artifacts.request, status: "cancelled", resolvedAt: now },
+          });
+          yield* emitProviderEvent({
+            type: "node.updated",
+            driver: CODEX_PROVIDER,
+            node: { ...artifacts.node, status: "cancelled", completedAt: now },
+          });
+          yield* emitProviderEvent({
+            type: "turn_item.updated",
+            driver: CODEX_PROVIDER,
+            turnItem: {
+              ...artifacts.turnItem,
+              status: "cancelled",
+              completedAt: now,
+              updatedAt: now,
+            },
+          });
+        });
+
+        const awaitPendingRuntimeRequest = <A>(input: {
+          readonly artifacts: {
+            readonly node: OrchestrationV2ExecutionNode;
+            readonly request: OrchestrationV2RuntimeRequest;
+            readonly turnItem: OrchestrationV2TurnItem;
+          };
+          readonly deferred: Deferred.Deferred<A, never>;
+          readonly entry: PendingCodexRuntimeRequest;
+        }) =>
+          Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              yield* Ref.update(pendingRuntimeRequests, (current) => {
+                const updated = new Map(current);
+                updated.set(String(input.artifacts.request.id), input.entry);
+                return updated;
+              });
+              yield* emitProviderEvent({
+                type: "node.updated",
+                driver: CODEX_PROVIDER,
+                node: input.artifacts.node,
+              });
+              yield* emitProviderEvent({
+                type: "turn_item.updated",
+                driver: CODEX_PROVIDER,
+                turnItem: input.artifacts.turnItem,
+              });
+              yield* emitProviderEvent({
+                type: "runtime_request.updated",
+                driver: CODEX_PROVIDER,
+                threadId: input.artifacts.node.threadId,
+                runtimeRequest: input.artifacts.request,
+              });
+              return yield* restore(Deferred.await(input.deferred)).pipe(
+                Effect.ensuring(
+                  Ref.update(pendingRuntimeRequests, (current) => {
+                    const updated = new Map(current);
+                    updated.delete(String(input.artifacts.request.id));
+                    return updated;
+                  }),
+                ),
+                Effect.onInterrupt(() =>
+                  Effect.gen(function* () {
+                    yield* Effect.yieldNow;
+                    if (closing || retired || (yield* Deferred.isDone(input.deferred))) return;
+                    yield* cancelWithdrawnRequest(input.artifacts);
+                  }),
+                ),
+              );
+            }),
+          );
+
         yield* client.handleServerRequest("item/commandExecution/requestApproval", (payload) =>
           Effect.gen(function* () {
             const context = yield* awaitActiveTurn(payload.turnId);
@@ -6748,41 +6938,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               reason: payload.reason,
             });
             const decision = yield* Deferred.make<ProviderApprovalDecision, never>();
-            yield* Ref.update(pendingRuntimeRequests, (current) => {
-              const updated = new Map(current);
-              updated.set(String(artifacts.request.id), {
+            const resolved = yield* awaitPendingRuntimeRequest({
+              artifacts,
+              deferred: decision,
+              entry: {
                 type: "approval",
                 requestKind: "command",
                 decision,
-              });
-              return updated;
+              },
             });
-            yield* emitProviderEvent({
-              type: "node.updated",
-              driver: CODEX_PROVIDER,
-              node: artifacts.node,
-            });
-            yield* emitProviderEvent({
-              type: "turn_item.updated",
-              driver: CODEX_PROVIDER,
-              turnItem: artifacts.turnItem,
-            });
-            yield* emitProviderEvent({
-              type: "runtime_request.updated",
-              driver: CODEX_PROVIDER,
-              threadId: artifacts.node.threadId,
-              runtimeRequest: artifacts.request,
-            });
-
-            const resolved = yield* Deferred.await(decision).pipe(
-              Effect.ensuring(
-                Ref.update(pendingRuntimeRequests, (current) => {
-                  const updated = new Map(current);
-                  updated.delete(String(artifacts.request.id));
-                  return updated;
-                }),
-              ),
-            );
             if (resolved === "acceptForSession" || resolved === "acceptAlways") {
               allowance.add("command");
             }
@@ -6821,41 +6985,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               reason: payload.reason,
             });
             const decision = yield* Deferred.make<ProviderApprovalDecision, never>();
-            yield* Ref.update(pendingRuntimeRequests, (current) => {
-              const updated = new Map(current);
-              updated.set(String(artifacts.request.id), {
+            const resolved = yield* awaitPendingRuntimeRequest({
+              artifacts,
+              deferred: decision,
+              entry: {
                 type: "approval",
                 requestKind: "file-change",
                 decision,
-              });
-              return updated;
+              },
             });
-            yield* emitProviderEvent({
-              type: "node.updated",
-              driver: CODEX_PROVIDER,
-              node: artifacts.node,
-            });
-            yield* emitProviderEvent({
-              type: "turn_item.updated",
-              driver: CODEX_PROVIDER,
-              turnItem: artifacts.turnItem,
-            });
-            yield* emitProviderEvent({
-              type: "runtime_request.updated",
-              driver: CODEX_PROVIDER,
-              threadId: artifacts.node.threadId,
-              runtimeRequest: artifacts.request,
-            });
-
-            const resolved = yield* Deferred.await(decision).pipe(
-              Effect.ensuring(
-                Ref.update(pendingRuntimeRequests, (current) => {
-                  const updated = new Map(current);
-                  updated.delete(String(artifacts.request.id));
-                  return updated;
-                }),
-              ),
-            );
             if (resolved === "acceptForSession" || resolved === "acceptAlways") {
               allowance.add("file-change");
             }
@@ -6885,41 +7023,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               reason: payload.reason,
             });
             const decision = yield* Deferred.make<ProviderApprovalDecision, never>();
-            yield* Ref.update(pendingRuntimeRequests, (current) => {
-              const updated = new Map(current);
-              updated.set(String(artifacts.request.id), {
+            const resolved = yield* awaitPendingRuntimeRequest({
+              artifacts,
+              deferred: decision,
+              entry: {
                 type: "approval",
                 requestKind,
                 decision,
-              });
-              return updated;
+              },
             });
-            yield* emitProviderEvent({
-              type: "node.updated",
-              driver: CODEX_PROVIDER,
-              node: artifacts.node,
-            });
-            yield* emitProviderEvent({
-              type: "turn_item.updated",
-              driver: CODEX_PROVIDER,
-              turnItem: artifacts.turnItem,
-            });
-            yield* emitProviderEvent({
-              type: "runtime_request.updated",
-              driver: CODEX_PROVIDER,
-              threadId: artifacts.node.threadId,
-              runtimeRequest: artifacts.request,
-            });
-
-            const resolved = yield* Deferred.await(decision).pipe(
-              Effect.ensuring(
-                Ref.update(pendingRuntimeRequests, (current) => {
-                  const updated = new Map(current);
-                  updated.delete(String(artifacts.request.id));
-                  return updated;
-                }),
-              ),
-            );
             return permissionsResponseFromDecision({
               decision: resolved,
               permissions: payload.permissions,
@@ -6985,41 +7097,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               options: described.options,
             });
             const decision = yield* Deferred.make<ProviderApprovalDecision, never>();
-            yield* Ref.update(pendingRuntimeRequests, (current) => {
-              const updated = new Map(current);
-              updated.set(String(artifacts.request.id), {
+            const resolved = yield* awaitPendingRuntimeRequest({
+              artifacts,
+              deferred: decision,
+              entry: {
                 type: "approval",
                 requestKind: "mcp-elicitation",
                 decision,
-              });
-              return updated;
+              },
             });
-            yield* emitProviderEvent({
-              type: "node.updated",
-              driver: CODEX_PROVIDER,
-              node: artifacts.node,
-            });
-            yield* emitProviderEvent({
-              type: "turn_item.updated",
-              driver: CODEX_PROVIDER,
-              turnItem: artifacts.turnItem,
-            });
-            yield* emitProviderEvent({
-              type: "runtime_request.updated",
-              driver: CODEX_PROVIDER,
-              threadId: artifacts.node.threadId,
-              runtimeRequest: artifacts.request,
-            });
-
-            const resolved = yield* Deferred.await(decision).pipe(
-              Effect.ensuring(
-                Ref.update(pendingRuntimeRequests, (current) => {
-                  const updated = new Map(current);
-                  updated.delete(String(artifacts.request.id));
-                  return updated;
-                }),
-              ),
-            );
             const response = toMcpElicitationResponse(payload, resolved);
             // The person's answer in the app is what T3 Code's own request goes by, so it is
             // left with the request before Codex carries a reply back.
@@ -7064,41 +7150,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               reason: payload.reason,
             });
             const decision = yield* Deferred.make<ProviderApprovalDecision, never>();
-            yield* Ref.update(pendingRuntimeRequests, (current) => {
-              const updated = new Map(current);
-              updated.set(String(artifacts.request.id), {
+            const resolved = yield* awaitPendingRuntimeRequest({
+              artifacts,
+              deferred: decision,
+              entry: {
                 type: "approval",
                 requestKind: "command",
                 decision,
-              });
-              return updated;
+              },
             });
-            yield* emitProviderEvent({
-              type: "node.updated",
-              driver: CODEX_PROVIDER,
-              node: artifacts.node,
-            });
-            yield* emitProviderEvent({
-              type: "turn_item.updated",
-              driver: CODEX_PROVIDER,
-              turnItem: artifacts.turnItem,
-            });
-            yield* emitProviderEvent({
-              type: "runtime_request.updated",
-              driver: CODEX_PROVIDER,
-              threadId: artifacts.node.threadId,
-              runtimeRequest: artifacts.request,
-            });
-
-            const resolved = yield* Deferred.await(decision).pipe(
-              Effect.ensuring(
-                Ref.update(pendingRuntimeRequests, (current) => {
-                  const updated = new Map(current);
-                  updated.delete(String(artifacts.request.id));
-                  return updated;
-                }),
-              ),
-            );
             if (resolved === "acceptForSession" || resolved === "acceptAlways") {
               allowance.add("command");
             }
@@ -7133,41 +7193,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               reason: payload.reason,
             });
             const decision = yield* Deferred.make<ProviderApprovalDecision, never>();
-            yield* Ref.update(pendingRuntimeRequests, (current) => {
-              const updated = new Map(current);
-              updated.set(String(artifacts.request.id), {
+            const resolved = yield* awaitPendingRuntimeRequest({
+              artifacts,
+              deferred: decision,
+              entry: {
                 type: "approval",
                 requestKind: "file-change",
                 decision,
-              });
-              return updated;
+              },
             });
-            yield* emitProviderEvent({
-              type: "node.updated",
-              driver: CODEX_PROVIDER,
-              node: artifacts.node,
-            });
-            yield* emitProviderEvent({
-              type: "turn_item.updated",
-              driver: CODEX_PROVIDER,
-              turnItem: artifacts.turnItem,
-            });
-            yield* emitProviderEvent({
-              type: "runtime_request.updated",
-              driver: CODEX_PROVIDER,
-              threadId: artifacts.node.threadId,
-              runtimeRequest: artifacts.request,
-            });
-
-            const resolved = yield* Deferred.await(decision).pipe(
-              Effect.ensuring(
-                Ref.update(pendingRuntimeRequests, (current) => {
-                  const updated = new Map(current);
-                  updated.delete(String(artifacts.request.id));
-                  return updated;
-                }),
-              ),
-            );
             if (resolved === "acceptForSession" || resolved === "acceptAlways") {
               allowance.add("file-change");
             }
@@ -7194,40 +7228,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               questions: payload.questions,
             });
             const answers = yield* Deferred.make<ProviderUserInputAnswers, never>();
-            yield* Ref.update(pendingRuntimeRequests, (current) => {
-              const updated = new Map(current);
-              updated.set(String(artifacts.request.id), {
+            const resolved = yield* awaitPendingRuntimeRequest({
+              artifacts,
+              deferred: answers,
+              entry: {
                 type: "user_input",
                 answers,
-              });
-              return updated;
+              },
             });
-            yield* emitProviderEvent({
-              type: "node.updated",
-              driver: CODEX_PROVIDER,
-              node: artifacts.node,
-            });
-            yield* emitProviderEvent({
-              type: "turn_item.updated",
-              driver: CODEX_PROVIDER,
-              turnItem: artifacts.turnItem,
-            });
-            yield* emitProviderEvent({
-              type: "runtime_request.updated",
-              driver: CODEX_PROVIDER,
-              threadId: artifacts.node.threadId,
-              runtimeRequest: artifacts.request,
-            });
-
-            const resolved = yield* Deferred.await(answers).pipe(
-              Effect.ensuring(
-                Ref.update(pendingRuntimeRequests, (current) => {
-                  const updated = new Map(current);
-                  updated.delete(String(artifacts.request.id));
-                  return updated;
-                }),
-              ),
-            );
             return {
               answers: toCodexUserInputAnswers(resolved, artifacts.nativeQuestionIds),
             } satisfies CodexSchema.ToolRequestUserInputResponse;
@@ -7929,6 +7937,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 input.completedAt,
                 input.status === "interrupted" || input.status === "failed",
               );
+              if (input.status === "interrupted" && !input.continueRun) {
+                for (const subagent of (yield* Ref.get(subagentThreads)).values()) {
+                  if (
+                    subagent.nativeTurnIds.size === 0 &&
+                    isOrchestrationV2WorkActive(subagent.task.status) &&
+                    isSubagentThreadDescendantOf(subagent, input.context)
+                  ) {
+                    yield* interruptUnstartedSubagent(subagent, input.completedAt);
+                  }
+                }
+              }
               if (input.context.subagent === null && !input.continueRun) {
                 yield* emitOrDeferRootTerminal({
                   ...input,
@@ -8944,7 +8963,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               if (state.running.size > 0 || state.saved.size > 0) return true;
             }
             for (const subagent of (yield* Ref.get(subagentThreads)).values()) {
-              if (subagent.task.status === "running") {
+              if (isOrchestrationV2WorkActive(subagent.task.status)) {
                 return true;
               }
             }
@@ -8952,22 +8971,27 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }),
           // Untraced: the run's event stream calls this once per provider event.
           hasPendingBackgroundWorkForThread: Effect.fnUntraced(function* (providerThread) {
-            const contexts = [
-              ...(yield* Ref.get(activeTurns)).values(),
-              ...(yield* Ref.get(settledTurns)).values(),
-            ];
+            const active = yield* Ref.get(activeTurns);
+            const contexts = [...active.values(), ...(yield* Ref.get(settledTurns)).values()];
             const roots = contexts.filter(
               (context) => context.providerThread.id === providerThread.id,
             );
             for (const context of contexts) {
-              if (!roots.some((root) => context === root || isDescendantCodexTurn(context, root)))
+              if (
+                !roots.some((root) => context === root || isDescendantCodexTurn(context, root)) &&
+                !isSubagentOfProviderThread(context, providerThread.id)
+              )
                 continue;
               if (yield* turnHasRetainedBackgroundWork(context.nativeTurnId)) return true;
+              if (context.subagent !== null && active.has(context.nativeTurnId)) return true;
+            }
+            for (const subagent of (yield* Ref.get(subagentThreads)).values()) {
               if (
-                context.subagent !== null &&
-                (yield* Ref.get(activeTurns)).has(context.nativeTurnId)
-              )
+                isOrchestrationV2WorkActive(subagent.task.status) &&
+                isSubagentThreadOfProviderThread(subagent, providerThread.id)
+              ) {
                 return true;
+              }
             }
             return false;
           }),
@@ -9397,50 +9421,90 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   );
               }
               const { turnInput, goalTurns } = yield* resolveGoalStopTarget(requestedInput);
-              const [activeTurnContexts, settledTurnContexts] =
-                yield* turnTerminalizationPermit.withPermits(1)(
-                  Effect.gen(function* () {
-                    return [
-                      Array.from((yield* Ref.get(activeTurns)).values()),
-                      Array.from((yield* Ref.get(settledTurns)).values()),
-                    ] as const;
-                  }),
-                );
-              const activeTurn =
-                activeTurnContexts.find(
-                  (candidate) => candidate.providerTurnId === turnInput.providerTurnId,
-                ) ??
-                (turnInput.requestRuntimeRestart === true
-                  ? settledTurnContexts.find(
-                      (candidate) => candidate.providerThread.id === turnInput.providerThread.id,
-                    )
-                  : undefined);
-              const lineageRoots = Array.from(
-                new Set([
-                  ...(activeTurn === undefined ? [] : [activeTurn]),
-                  ...(startingRetry === undefined ? [] : [startingRetry]),
-                  ...goalTurns,
-                ]),
+              const {
+                settledTurnContexts,
+                lineageRoots,
+                inLineage,
+                interruptTargetContexts,
+                interruptedUnstartedSubagents,
+              } = yield* turnTerminalizationPermit.withPermits(1)(
+                Effect.gen(function* () {
+                  const activeTurnContexts = Array.from((yield* Ref.get(activeTurns)).values());
+                  const settledTurnContexts = Array.from((yield* Ref.get(settledTurns)).values());
+                  const activeRootTurn = activeTurnContexts.find(
+                    (candidate) => candidate.providerTurnId === turnInput.providerTurnId,
+                  );
+                  const activeTurn =
+                    activeRootTurn ??
+                    (turnInput.requestRuntimeRestart === true
+                      ? settledTurnContexts.find(
+                          (candidate) =>
+                            candidate.providerThread.id === turnInput.providerThread.id,
+                        )
+                      : undefined);
+                  const lineageRoots = Array.from(
+                    new Set([
+                      ...(activeTurn === undefined ? [] : [activeTurn]),
+                      ...(startingRetry === undefined ? [] : [startingRetry]),
+                      ...goalTurns,
+                    ]),
+                  );
+                  const fallbackThreadSubagents =
+                    activeRootTurn === undefined &&
+                    startingRetry === undefined &&
+                    goalTurns.length === 0;
+                  const isLineageMember = (context: ActiveCodexTurnContext) =>
+                    lineageRoots.some(
+                      (root) => context === root || isDescendantCodexTurn(context, root),
+                    );
+                  const inLineage = (context: ActiveCodexTurnContext) =>
+                    isLineageMember(context) ||
+                    (fallbackThreadSubagents &&
+                      isSubagentOfProviderThread(context, turnInput.providerThread.id));
+                  const interruptTargetContexts = [
+                    ...(activeTurn === undefined ? [] : [activeTurn]),
+                    ...activeTurnContexts.filter(
+                      (candidate) => candidate !== activeTurn && inLineage(candidate),
+                    ),
+                    ...settledTurnContexts.filter(
+                      (candidate) =>
+                        candidate !== activeTurn &&
+                        ((turnInput.requestRuntimeRestart === true &&
+                          (candidate.providerThread.id === turnInput.providerThread.id ||
+                            isSubagentOfProviderThread(candidate, turnInput.providerThread.id))) ||
+                          isLineageMember(candidate)),
+                    ),
+                  ];
+                  let interruptedUnstartedSubagents = 0;
+                  if (fallbackThreadSubagents) {
+                    const completedAt = yield* DateTime.now;
+                    for (const subagent of (yield* Ref.get(subagentThreads)).values()) {
+                      if (
+                        subagent.nativeTurnIds.size === 0 &&
+                        isOrchestrationV2WorkActive(subagent.task.status) &&
+                        (lineageRoots.some((root) =>
+                          isSubagentThreadDescendantOf(subagent, root),
+                        ) ||
+                          isSubagentThreadOfProviderThread(subagent, turnInput.providerThread.id))
+                      ) {
+                        yield* interruptUnstartedSubagent(subagent, completedAt);
+                        interruptedUnstartedSubagents += 1;
+                      }
+                    }
+                  }
+                  return {
+                    settledTurnContexts,
+                    lineageRoots,
+                    inLineage,
+                    interruptTargetContexts,
+                    interruptedUnstartedSubagents,
+                  };
+                }),
               );
-              const inLineage = (context: ActiveCodexTurnContext) =>
-                lineageRoots.some(
-                  (root) => context === root || isDescendantCodexTurn(context, root),
-                );
-              const interruptTargetContexts = [
-                ...(activeTurn === undefined ? [] : [activeTurn]),
-                ...activeTurnContexts.filter(
-                  (candidate) => candidate !== activeTurn && inLineage(candidate),
-                ),
-                ...settledTurnContexts.filter(
-                  (candidate) =>
-                    candidate !== activeTurn &&
-                    ((turnInput.requestRuntimeRestart === true &&
-                      candidate.providerThread.id === turnInput.providerThread.id) ||
-                      inLineage(candidate)),
-                ),
-              ];
               if (interruptTargetContexts.length === 0) {
-                if (turnInput.requestRuntimeRestart === true) return;
+                if (interruptedUnstartedSubagents > 0 || turnInput.requestRuntimeRestart === true) {
+                  return;
+                }
                 return yield* toProtocolError(
                   `Provider turn ${turnInput.providerTurnId} is not active and cannot be interrupted.`,
                 );
