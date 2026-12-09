@@ -1,7 +1,7 @@
 import { vi } from "vite-plus/test";
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { MspError } from "@muse-code/sdk";
+import { MspError, ProtocolError, type ProcessExit } from "@muse-code/sdk";
 import {
   MUSE_DEFAULT_MODEL,
   EnvironmentId,
@@ -29,7 +29,9 @@ import * as Option from "effect/Option";
 import type * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Queue from "effect/Queue";
+import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -89,6 +91,9 @@ const makeFakeMuse = Effect.fnUntraced(function* (idPrefix = "native") {
   const closed = pendingPromise<void>();
   const exited = pendingPromise<Awaited<MuseSdkHost["exited"]>>();
   let notify: Parameters<MuseSdkHost["connection"]["onNotification"]>[0] = () => {};
+  let onProtocolErrorHandler: Parameters<
+    MuseSdkHost["connection"]["onProtocolError"]
+  >[0] = () => {};
   let sequence = 0;
   let sessionId = "";
   const closing = pendingPromise<void>();
@@ -141,7 +146,9 @@ const makeFakeMuse = Effect.fnUntraced(function* (idPrefix = "native") {
       onNotification: (handler) => {
         notify = handler;
       },
-      onProtocolError: () => {},
+      onProtocolError: (handler) => {
+        onProtocolErrorHandler = handler;
+      },
       onServerRequest: () => {},
       closed: closed.promise,
     },
@@ -163,10 +170,23 @@ const makeFakeMuse = Effect.fnUntraced(function* (idPrefix = "native") {
     observeProcessExit: (callback: MuseSdkHostOptions["onProcessExit"]) => {
       onProcessExit = callback;
     },
-    exitProcess: () => Effect.sync(() => onProcessExit?.({ code: 1, signal: null })),
+    exitProcess: (exit: ProcessExit = { code: 1, signal: null }) =>
+      Effect.sync(() => onProcessExit?.(exit)),
     holdClose: (gate: Promise<void>) => {
       closeGate = gate;
     },
+    closeConnectionOnly: () =>
+      Effect.sync(() => {
+        closed.resolve();
+      }),
+    exitWith: (exit: ProcessExit) =>
+      Effect.sync(() => {
+        exited.resolve(exit);
+      }),
+    emitProtocolError: (error: ProtocolError) =>
+      Effect.sync(() => {
+        onProtocolErrorHandler(error);
+      }),
     disconnect: () =>
       Effect.sync(() => {
         closed.resolve();
@@ -1510,6 +1530,198 @@ describe("MuseAdapterV2", () => {
         { nativeId: "child-session-1", roster: ["child-session-1"] },
         { nativeId: "child-session-1", roster: [] },
       ]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "recovers from isolated malformed stdout lines with rate-limited logging and never leaks error.line",
+    () => {
+      const warnings: Array<unknown> = [];
+      return Effect.gen(function* () {
+        const secret = "muse-single-bad-line-secret-sentinel";
+        const fake = yield* makeFakeMuse();
+        const harness = yield* makeHarness(fake);
+        const { nativeId } = yield* startConversation(harness, fake);
+
+        yield* fake.emitProtocolError(
+          new ProtocolError("inbound frame is not valid JSON", `raw-noise ${secret}`),
+        );
+        yield* fake.emitProtocolError(
+          new ProtocolError(
+            "inbound frame is not a JSON-RPC 2.0 object",
+            JSON.stringify({ debug: secret }),
+          ),
+        );
+        yield* fake.emit("item/completed", {
+          turnId: nativeId,
+          item: {
+            itemId: "msg-1",
+            kind: "agentMessage",
+            revision: 1,
+            status: "completed",
+            turnId: nativeId,
+            text: "Recovered cleanly",
+          },
+        });
+        yield* fake.emit("turn/completed", { turnId: nativeId, terminal: "completed" });
+
+        const terminal = yield* harness.takeEvent("turn.terminal");
+        assert.strictEqual(terminal.status, "completed");
+        assert.strictEqual(fake.closeCount(), 0);
+        assert.lengthOf(warnings, 1);
+        assert.notInclude(JSON.stringify({ warnings, events: harness.allEvents }), secret);
+      }).pipe(
+        Effect.provide(
+          Logger.layer([
+            Logger.make(({ logLevel, message, fiber }) => {
+              if (logLevel === "Warn") {
+                warnings.push({
+                  message,
+                  annotations: fiber.getRef(References.CurrentLogAnnotations),
+                });
+              }
+            }),
+          ]),
+        ),
+        Effect.scoped,
+        Effect.provide(testLayer),
+      );
+    },
+  );
+
+  it.effect(
+    "resets consecutive malformed line counter on valid notifications and trips circuit breaker at 16 without leaking error.line",
+    () =>
+      Effect.gen(function* () {
+        const secret = "muse-breaker-secret-sentinel";
+        const fake = yield* makeFakeMuse();
+        const harness = yield* makeHarness(fake);
+        const { nativeId } = yield* startConversation(harness, fake);
+
+        // 15 bad lines followed by a valid notification resets the consecutive counter.
+        for (let i = 0; i < 15; i += 1) {
+          yield* fake.emitProtocolError(
+            new ProtocolError("inbound frame is not valid JSON", `burst-1-${i} ${secret}`),
+          );
+        }
+        yield* fake.emit("item/updated", {
+          turnId: nativeId,
+          item: {
+            itemId: "msg-1",
+            kind: "agentMessage",
+            revision: 1,
+            status: "inProgress",
+            turnId: nativeId,
+            text: "Still alive",
+          },
+        });
+        yield* harness.takeEvent("message.updated");
+        assert.strictEqual(fake.closeCount(), 0);
+
+        // 16 consecutive bad lines trip the circuit breaker.
+        for (let i = 0; i < 16; i += 1) {
+          yield* fake.emitProtocolError(
+            new ProtocolError("inbound frame is not valid JSON", `burst-2-${i} ${secret}`),
+          );
+        }
+
+        const terminal = yield* harness.takeEvent("turn.terminal");
+        assert.strictEqual(terminal.status, "failed");
+        assert.strictEqual(terminal.threadDisposition, "broken");
+        const streamExit = yield* Deferred.await(harness.eventsEnded);
+        assert.strictEqual(streamExit._tag, "Failure");
+        assert.notInclude(
+          JSON.stringify({
+            failure: terminal.failure,
+            streamExit,
+            events: harness.allEvents,
+          }),
+          secret,
+        );
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "rejects oversized Muse frames fatally without leaking error.line into errors or payloads",
+    () =>
+      Effect.gen(function* () {
+        const secret = "muse-oversized-line-secret-sentinel";
+        const fake = yield* makeFakeMuse();
+        const harness = yield* makeHarness(fake);
+        yield* startConversation(harness, fake);
+
+        yield* fake.emitProtocolError(
+          new ProtocolError("inbound frame exceeds 10485760 bytes", `payload ${secret}`),
+        );
+
+        const terminal = yield* harness.takeEvent("turn.terminal");
+        assert.strictEqual(terminal.status, "failed");
+        assert.strictEqual(terminal.threadDisposition, "broken");
+        assert.include(terminal.failure?.message ?? "", "maximum frame size");
+        const streamExit = yield* Deferred.await(harness.eventsEnded);
+        assert.strictEqual(streamExit._tag, "Failure");
+        assert.notInclude(
+          JSON.stringify({
+            failure: terminal.failure,
+            streamExit,
+            events: harness.allEvents,
+          }),
+          secret,
+        );
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "preserves genuine process exit status on EOF mid-line and strips error.line from failures",
+    () =>
+      Effect.gen(function* () {
+        const secret = "muse-eof-midline-secret-sentinel";
+        const fake = yield* makeFakeMuse();
+        const harness = yield* makeHarness(fake);
+        yield* startConversation(harness, fake);
+
+        // Mirrors @muse-code/sdk #readLoop(): partial-line ProtocolError, then EOF, then process exit.
+        yield* fake.emitProtocolError(
+          new ProtocolError(
+            "inbound frame ended without a newline",
+            `{"jsonrpc":"2.0","token":"${secret}`,
+          ),
+        );
+        yield* fake.closeConnectionOnly();
+        yield* fake.exitWith({ code: 137, signal: null });
+
+        const terminal = yield* harness.takeEvent("turn.terminal");
+        assert.strictEqual(terminal.status, "failed");
+        assert.strictEqual(terminal.threadDisposition, "broken");
+        assert.include(terminal.failure?.message ?? "", "Muse exited unexpectedly (137)");
+        const streamExit = yield* Deferred.await(harness.eventsEnded);
+        assert.strictEqual(streamExit._tag, "Failure");
+        assert.notInclude(
+          JSON.stringify({
+            failure: terminal.failure,
+            streamExit,
+            events: harness.allEvents,
+          }),
+          secret,
+        );
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("strips ProtocolError.line when an SDK request rejects with a framing violation", () =>
+    Effect.gen(function* () {
+      const secret = "muse-rpc-framing-secret-sentinel";
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      fake.queueResponse(
+        "session/read",
+        new ProtocolError("response result must be an object", `{"secret":"${secret}"}`),
+      );
+
+      const exit = yield* harness.runtime
+        .readThreadSnapshot({ providerThread: harness.providerThread })
+        .pipe(Effect.exit);
+      assert.strictEqual(exit._tag, "Failure");
+      assert.notInclude(JSON.stringify(exit), secret);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });

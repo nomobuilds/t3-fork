@@ -44,6 +44,8 @@ const decodeNoticeUpdate = Schema.decodeUnknownOption(
 );
 
 export interface AcpClientOptions {
+  readonly maxIncomingMessageBytes?: AcpProtocol.AcpPatchedProtocolOptions["maxIncomingMessageBytes"];
+  readonly maxConsecutiveMalformedLines?: AcpProtocol.AcpPatchedProtocolOptions["maxConsecutiveMalformedLines"];
   readonly logIncoming?: boolean;
   readonly logOutgoing?: boolean;
   readonly logger?: (event: AcpProtocol.AcpProtocolLogEvent) => Effect.Effect<void, never>;
@@ -897,6 +899,12 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
     stdio: stdio,
     ...(terminationError ? { terminationError } : {}),
     serverRequestMethods: new Set(AcpRpcs.CompatClientRpcs.requests.keys()),
+    ...(options.maxIncomingMessageBytes !== undefined
+      ? { maxIncomingMessageBytes: options.maxIncomingMessageBytes }
+      : {}),
+    ...(options.maxConsecutiveMalformedLines !== undefined
+      ? { maxConsecutiveMalformedLines: options.maxConsecutiveMalformedLines }
+      : {}),
     ...(options.logIncoming !== undefined ? { logIncoming: options.logIncoming } : {}),
     ...(options.logOutgoing !== undefined ? { logOutgoing: options.logOutgoing } : {}),
     ...(options.logger ? { logger: options.logger } : {}),

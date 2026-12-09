@@ -30,10 +30,12 @@ import { AgentScope } from "@t3tools/shared/AgentScope";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -71,13 +73,17 @@ import {
   museUsageToLimits,
 } from "./usageLimits.ts";
 import {
+  classifyMuseProtocolError,
   createMuseSdkHostEffect,
+  MUSE_MAX_CONSECUTIVE_MALFORMED_LINES,
   MuseSdkError,
   museApprovalMode,
   museCanonicalPath,
   musePermissionProfile,
   museWorkspaceRoot,
+  sanitizeMuseSdkError,
   type createMuseSdkHost,
+  type MuseProtocolErrorClassification,
   type MuseSdkHost,
 } from "./sdk.ts";
 import type * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
@@ -108,6 +114,8 @@ import { museItemStatus, museToolPresentation } from "./itemPresentation.ts";
 const MUSE_PROVIDER = ProviderDriverKind.make("muse");
 const isOpenSessionError = Schema.is(ProviderAdapter.ProviderAdapterOpenSessionError);
 const isProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
+const MUSE_MALFORMED_LINE_LOG_INTERVAL_MS = 10_000;
+const MUSE_EXIT_STATUS_GRACE = "250 millis";
 
 const MuseProviderCapabilitiesV2 = {
   runtimePolicy: { enforcement: "native" },
@@ -345,6 +353,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       >();
       type Inbox =
         | { type: "notification"; method: string; params: unknown; epoch: number }
+        | { type: "protocolError"; classified: MuseProtocolErrorClassification; epoch: number }
         | { type: "failure"; cause: unknown; epoch: number }
         | { type: "flush"; turn: ActiveTurn };
       const inbox = yield* Queue.unbounded<Inbox>();
@@ -352,6 +361,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       const eventPermit = yield* Semaphore.make(1);
       let host: MuseSdkHost;
       let hostEpoch = 0;
+      let consecutiveMalformedLines = 0;
+      let lastMalformedLineWarnAt: number | undefined;
+      let suppressedMalformedLineWarnings = 0;
       let closed = false;
       let broken = false;
       // Only idle host failures can be retried on this runtime.
@@ -389,8 +401,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         params: Record<string, unknown>,
         command = true,
         commandId?: string,
-      ) =>
-        Effect.tryPromise({
+      ) => {
+        const requestEpoch = hostEpoch;
+        return Effect.tryPromise({
           try: () =>
             command
               ? host.connection.command(
@@ -405,14 +418,23 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                   ...(nativeSessionId ? { sessionId: nativeSessionId } : {}),
                   ...params,
                 }),
-          catch: (cause) =>
-            protocolError(
-              cause instanceof Error && cause.message
-                ? `Muse ${method} failed: ${cause.message}`
+          catch: (cause) => {
+            const sanitized = sanitizeMuseSdkError(cause);
+            return protocolError(
+              sanitized instanceof Error && sanitized.message
+                ? `Muse ${method} failed: ${sanitized.message}`
                 : `Muse ${method} failed`,
-              cause,
-            ),
+              sanitized,
+            );
+          },
         }).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              if (requestEpoch === hostEpoch) {
+                consecutiveMalformedLines = 0;
+              }
+            }),
+          ),
           Effect.timeout(options.requestTimeoutMs ?? 30_000),
           Effect.catchTags({
             // The enclosing operation owns the span for this inline handler.
@@ -422,6 +444,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             }),
           }),
         );
+      };
       const updateSession = Effect.fnUntraced(function* (
         status: OrchestrationV2ProviderSession["status"],
         lastError: string | null = null,
@@ -1151,7 +1174,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         relaunchable = !turn;
         wake = undefined;
         const rootCause = Cause.isCause(cause) ? Cause.squash(cause) : cause;
-        const failure = isOpenSessionError(rootCause) ? rootCause.cause : rootCause;
+        const rawFailure = isOpenSessionError(rootCause) ? rootCause.cause : rootCause;
+        const failure = sanitizeMuseSdkError(rawFailure);
+        const sanitizedCause = sanitizeMuseSdkError(rootCause);
         const detail = isProtocolError(failure)
           ? failure.detail
           : failure instanceof Error
@@ -1163,7 +1188,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           yield* updateSession("error", detail);
         }
         yield* settleObservedChildren("failed");
-        if (turn) yield* Queue.fail(events, protocolError(detail, cause));
+        if (turn) yield* Queue.fail(events, protocolError(detail, sanitizedCause));
         yield* Effect.tryPromise({
           try: () => failed.close(),
           catch: (cause) => new MuseSdkError({ operation: "close", cause }),
@@ -1774,7 +1799,53 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               turn.dirty.clear();
             } else if (entry.epoch === hostEpoch) {
               if (entry.type === "failure") yield* failHost(entry.cause);
-              else {
+              else if (entry.type === "protocolError") {
+                const { classified } = entry;
+                if (classified.kind === "eof-partial-line") {
+                  // Leave truncated trailing EOF frames to the exit/close handlers so exit status is not masked.
+                  yield* Effect.logWarning("Ignored truncated Muse stdout line at EOF").pipe(
+                    Effect.annotateLogs({
+                      reason: classified.kind,
+                      ...(classified.lineBytes === undefined
+                        ? {}
+                        : { lineBytes: classified.lineBytes }),
+                    }),
+                  );
+                } else if (classified.kind === "malformed-line") {
+                  consecutiveMalformedLines += 1;
+                  const now = yield* Clock.currentTimeMillis;
+                  if (
+                    lastMalformedLineWarnAt === undefined ||
+                    now - lastMalformedLineWarnAt >= MUSE_MALFORMED_LINE_LOG_INTERVAL_MS
+                  ) {
+                    const suppressedWarnings = suppressedMalformedLineWarnings;
+                    lastMalformedLineWarnAt = now;
+                    suppressedMalformedLineWarnings = 0;
+                    yield* Effect.logWarning("Skipped a malformed Muse stdout line").pipe(
+                      Effect.annotateLogs({
+                        reason: classified.reason,
+                        consecutiveMalformedLines,
+                        ...(classified.lineBytes === undefined
+                          ? {}
+                          : { lineBytes: classified.lineBytes }),
+                        ...(suppressedWarnings > 0 ? { suppressedWarnings } : {}),
+                      }),
+                    );
+                  } else {
+                    suppressedMalformedLineWarnings += 1;
+                  }
+                  if (consecutiveMalformedLines >= MUSE_MAX_CONSECUTIVE_MALFORMED_LINES) {
+                    yield* failHost(
+                      new Error(
+                        `Muse emitted ${MUSE_MAX_CONSECUTIVE_MALFORMED_LINES} consecutive malformed stdout lines.`,
+                      ),
+                    );
+                  }
+                } else {
+                  yield* failHost(new Error(classified.detail));
+                }
+              } else {
+                consecutiveMalformedLines = 0;
                 if (options.nativeEventLogger && entry.method !== "item/delta")
                   yield* options.nativeEventLogger.write(
                     { provider: "muse", method: entry.method, params: entry.params },
@@ -1795,6 +1866,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       );
       const launchHost = Effect.fnUntraced(function* () {
         const epoch = ++hostEpoch;
+        consecutiveMalformedLines = 0;
+        lastMalformedLineWarnAt = undefined;
+        suppressedMalformedLineWarnings = 0;
         const mcpSession = yield* mcpSessions.read(input.threadId);
         const environment = McpProviderSession.withAgentDeviceEnvironment(
           {
@@ -1872,39 +1946,66 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           });
         });
         created.connection.onProtocolError((cause) => {
-          Queue.offerUnsafe(inbox, { type: "failure", cause, epoch });
+          // Strip raw wire lines (`error.line`) immediately before enqueueing.
+          Queue.offerUnsafe(inbox, {
+            type: "protocolError",
+            classified: classifyMuseProtocolError(cause),
+            epoch,
+          });
         });
         created.connection.onServerRequest(async (request) => {
           if (request.method === "approval/request" || request.method === "userInput/request")
             return {};
           throw new Error(`Unsupported Muse server request: ${request.method}`);
         });
-        void created.connection.closed.then(() => {
-          if (!closed && epoch === hostEpoch)
-            Queue.offerUnsafe(inbox, {
-              type: "failure",
-              cause: new Error("Muse connection closed unexpectedly"),
-              epoch,
-            });
-        });
+        const formatExitError = (exit: ProcessExit) => {
+          const reason = created
+            .stderrTail?.()
+            .findLast((line) => line.trim())
+            ?.trim();
+          return new Error(
+            `Muse exited unexpectedly (${exit.code ?? exit.signal})${reason ? `: ${reason}` : ""}`,
+          );
+        };
         const reportExit = (exit: ProcessExit) => {
           if (!closed && epoch === hostEpoch) {
-            const reason = created
-              .stderrTail?.()
-              .findLast((line) => line.trim())
-              ?.trim();
             Queue.offerUnsafe(inbox, {
               type: "failure",
-              cause: new Error(
-                `Muse exited unexpectedly (${exit.code ?? exit.signal})${reason ? `: ${reason}` : ""}`,
-              ),
+              cause: formatExitError(exit),
               epoch,
             });
           }
         };
-        void created.exited.then(reportExit);
+        const connectionClosed = yield* Deferred.make<void>();
+        const sdkExited = yield* Deferred.make<ProcessExit>();
+        void created.connection.closed.then(() => {
+          Deferred.doneUnsafe(connectionClosed, Effect.void);
+        });
+        void created.exited.then((exit) => {
+          Deferred.doneUnsafe(sdkExited, Effect.succeed(exit));
+          reportExit(exit);
+        });
         yield* Deferred.await(processExited).pipe(
           Effect.tap((exit) => Effect.sync(() => reportExit(exit))),
+          Effect.forkIn(scope),
+        );
+        // Stdout EOF can arrive slightly before the process exit status; prefer genuine exit status.
+        yield* Deferred.await(connectionClosed).pipe(
+          Effect.andThen(
+            Effect.raceFirst(Deferred.await(processExited), Deferred.await(sdkExited)).pipe(
+              Effect.map(formatExitError),
+              Effect.timeoutOption(MUSE_EXIT_STATUS_GRACE),
+              Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+              Effect.map(Option.getOrElse(() => new Error("Muse connection closed unexpectedly"))),
+            ),
+          ),
+          Effect.tap((cause) =>
+            Effect.sync(() => {
+              if (!closed && epoch === hostEpoch) {
+                Queue.offerUnsafe(inbox, { type: "failure", cause, epoch });
+              }
+            }),
+          ),
           Effect.forkIn(scope),
         );
       });

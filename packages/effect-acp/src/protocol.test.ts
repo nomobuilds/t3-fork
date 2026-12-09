@@ -807,4 +807,291 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
       assert.equal((yield* Deferred.await(termination))._tag, testCase.expected);
     }),
   );
+
+  it.effect(
+    "skips isolated malformed stdout lines with rate-limited warnings and never logs raw contents",
+    () =>
+      Effect.gen(function* () {
+        const secret = "acp-malformed-stdout-secret-sentinel";
+        const { stdio, input } = yield* makeInMemoryStdio();
+        const events: Array<AcpProtocol.AcpProtocolLogEvent> = [];
+        const warnings: Array<unknown> = [];
+        let terminated = false;
+        const transport = yield* AcpProtocol.makeAcpPatchedProtocol({
+          stdio,
+          serverRequestMethods: new Set(),
+          logIncoming: true,
+          logger: (event) =>
+            Effect.sync(() => {
+              events.push(event);
+            }),
+          onTermination: () =>
+            Effect.sync(() => {
+              terminated = true;
+            }),
+        }).pipe(
+          Effect.provide(
+            Logger.layer([
+              Logger.make(({ logLevel, message, fiber }) => {
+                if (logLevel === "Warn") {
+                  warnings.push({
+                    message,
+                    annotations: fiber.getRef(References.CurrentLogAnnotations),
+                  });
+                }
+              }),
+            ]),
+          ),
+        );
+        const received = yield* Deferred.make<AcpProtocol.AcpIncomingNotification>();
+        yield* transport.incoming.pipe(
+          Stream.runForEach((notification) => Deferred.succeed(received, notification)),
+          Effect.forkScoped,
+        );
+
+        const validUpdate = encodeUnknownJsonString({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: "session-1", update: { sessionUpdate: "plan", entries: [] } },
+        });
+        yield* Queue.offer(
+          input,
+          encoder.encode(
+            `not-json ${secret}\n${encodeUnknownJsonString({ level: "info", token: secret })}\n${validUpdate}\n`,
+          ),
+        );
+
+        const notification = yield* TestClock.withLive(
+          Deferred.await(received).pipe(Effect.timeout("2 seconds")),
+        );
+        assert.equal(notification._tag, "SessionUpdate");
+        assert.isFalse(terminated);
+        assert.lengthOf(warnings, 1);
+        assert.lengthOf(
+          events.filter(({ stage }) => stage === "decode_failed"),
+          2,
+        );
+        assert.notInclude(encodeUnknownJsonString({ events, warnings }), secret);
+      }),
+  );
+
+  it.effect(
+    "resets consecutive malformed line count on valid JSON-RPC messages and trips the circuit breaker at 16",
+    () =>
+      Effect.gen(function* () {
+        const secret = "acp-circuit-breaker-secret-sentinel";
+        const { stdio, input, output } = yield* makeInMemoryStdio();
+        const termination = yield* Deferred.make<AcpError.AcpError>();
+        const events: Array<AcpProtocol.AcpProtocolLogEvent> = [];
+        const warnings: Array<unknown> = [];
+        const transport = yield* AcpProtocol.makeAcpPatchedProtocol({
+          stdio,
+          serverRequestMethods: new Set(),
+          logIncoming: true,
+          logger: (event) =>
+            Effect.sync(() => {
+              events.push(event);
+            }),
+          onTermination: (error) => Deferred.succeed(termination, error).pipe(Effect.asVoid),
+        }).pipe(
+          Effect.provide(
+            Logger.layer([
+              Logger.make(({ logLevel, message, fiber }) => {
+                if (logLevel === "Warn") {
+                  warnings.push({
+                    message,
+                    annotations: fiber.getRef(References.CurrentLogAnnotations),
+                  });
+                }
+              }),
+            ]),
+          ),
+        );
+
+        const notifications =
+          yield* Deferred.make<ReadonlyArray<AcpProtocol.AcpIncomingNotification>>();
+        yield* transport.incoming.pipe(
+          Stream.take(2),
+          Stream.runCollect,
+          Effect.flatMap((collected) => Deferred.succeed(notifications, collected)),
+          Effect.forkScoped,
+        );
+
+        const validFrame = (index: number) =>
+          encodeUnknownJsonString({
+            jsonrpc: "2.0",
+            method: "x/keepalive",
+            params: { index },
+          });
+        const badBurst = (count: number) =>
+          Array.from({ length: count }, (_, i) => `garbage-${i} ${secret}`).join("\n");
+
+        // 15 bad lines followed by a valid message resets the breaker, twice.
+        yield* Queue.offer(input, encoder.encode(`${badBurst(15)}\n${validFrame(1)}\n`));
+        yield* Queue.offer(input, encoder.encode(`${badBurst(15)}\n${validFrame(2)}\n`));
+
+        const received = yield* TestClock.withLive(
+          Deferred.await(notifications).pipe(Effect.timeout("2 seconds")),
+        );
+        assert.lengthOf(received, 2);
+        assert.isFalse(yield* Deferred.isDone(termination));
+
+        // 16 consecutive bad lines trip the circuit breaker and fail pending requests.
+        const pending = yield* transport
+          .request("x/test", { hello: "world" })
+          .pipe(Effect.flip, Effect.orDie, Effect.forkScoped);
+        yield* Queue.take(output);
+        yield* Queue.offer(input, encoder.encode(`${badBurst(16)}\n`));
+
+        const error = yield* TestClock.withLive(
+          Deferred.await(termination).pipe(Effect.timeout("2 seconds")),
+        );
+        assert.instanceOf(error, AcpError.AcpProtocolParseError);
+        assert.equal((error as AcpError.AcpProtocolParseError).operation, "decode-wire-message");
+        assert.strictEqual(yield* Fiber.join(pending), error);
+        assert.notInclude(
+          encodeUnknownJsonString({
+            message: error.message,
+            cause: error.cause,
+            events,
+            warnings,
+          }),
+          secret,
+        );
+      }),
+  );
+
+  it.effect(
+    "rejects oversized incoming lines incrementally before joining or parsing with AcpTransportError",
+    () =>
+      Effect.gen(function* () {
+        const secret = "acp-oversized-secret-sentinel";
+        const { stdio, input, output } = yield* makeInMemoryStdio();
+        const termination = yield* Deferred.make<AcpError.AcpError>();
+        const transport = yield* AcpProtocol.makeAcpPatchedProtocol({
+          stdio,
+          maxIncomingMessageBytes: 64,
+          serverRequestMethods: new Set(),
+          onTermination: (error) => Deferred.succeed(termination, error).pipe(Effect.asVoid),
+        });
+
+        const pending = yield* transport
+          .request("x/test", { hello: "world" })
+          .pipe(Effect.flip, Effect.orDie, Effect.forkScoped);
+        yield* Queue.take(output);
+
+        // Two chunks without any newline cross the 64-byte cap incrementally.
+        yield* Queue.offer(input, encoder.encode(`${secret}-`.padEnd(40, "a")));
+        yield* Effect.yieldNow;
+        assert.isFalse(yield* Deferred.isDone(termination));
+        yield* Queue.offer(input, encoder.encode("b".repeat(30)));
+
+        const error = yield* TestClock.withLive(
+          Deferred.await(termination).pipe(Effect.timeout("2 seconds")),
+        );
+        assert.instanceOf(error, AcpError.AcpTransportError);
+        assert.equal((error as AcpError.AcpTransportError).operation, "read-input-stream");
+        assert.strictEqual(yield* Fiber.join(pending), error);
+        assert.notInclude(
+          encodeUnknownJsonString({ message: error.message, cause: error.cause }),
+          secret,
+        );
+      }),
+  );
+
+  it.effect(
+    "rejects JSON-RPC batch responses and Defect payloads cleanly without poisoning pending maps",
+    () =>
+      Effect.gen(function* () {
+        for (const payload of [
+          encodeUnknownJsonString([{ jsonrpc: "2.0", id: 1, result: { ok: true } }]),
+          encodeUnknownJsonString({
+            jsonrpc: "2.0",
+            id: -32603,
+            error: {
+              _tag: "Defect",
+              code: 1,
+              message: "A defect occurred",
+              data: "acp-defect-secret-sentinel",
+            },
+          }),
+        ]) {
+          const { stdio, input, output } = yield* makeInMemoryStdio();
+          const termination = yield* Deferred.make<AcpError.AcpError>();
+          const clientMessages: Array<unknown> = [];
+          const transport = yield* AcpProtocol.makeAcpPatchedProtocol({
+            stdio,
+            serverRequestMethods: new Set(),
+            onTermination: (error) => Deferred.succeed(termination, error).pipe(Effect.asVoid),
+          });
+          yield* transport.clientProtocol
+            .run(0, (message) =>
+              Effect.sync(() => {
+                clientMessages.push(message);
+              }),
+            )
+            .pipe(Effect.forkScoped);
+
+          const pending = yield* transport
+            .request("x/test", { hello: "world" })
+            .pipe(Effect.flip, Effect.orDie, Effect.forkScoped);
+          yield* Queue.take(output);
+          yield* Queue.offer(input, encoder.encode(`${payload}\n`));
+
+          const error = yield* TestClock.withLive(
+            Deferred.await(termination).pipe(Effect.timeout("2 seconds")),
+          );
+          assert.instanceOf(error, AcpError.AcpProtocolParseError);
+          assert.strictEqual(yield* Fiber.join(pending), error);
+          assert.isFalse(
+            clientMessages.some(
+              (message) =>
+                typeof message === "object" &&
+                message !== null &&
+                "_tag" in message &&
+                message._tag === "Defect",
+            ),
+          );
+          assert.notInclude(
+            encodeUnknownJsonString({ message: error.message, cause: error.cause }),
+            "acp-defect-secret-sentinel",
+          );
+        }
+      }),
+  );
+
+  it.effect(
+    "preserves genuine process exit status when EOF occurs mid-line after malformed lines",
+    () =>
+      Effect.gen(function* () {
+        const { stdio, input, output } = yield* makeInMemoryStdio();
+        const termination = yield* Deferred.make<AcpError.AcpError>();
+        const processExit = new AcpError.AcpProcessExitedError({ code: 137 });
+        const transport = yield* AcpProtocol.makeAcpPatchedProtocol({
+          stdio,
+          terminationError: Effect.succeed(processExit),
+          serverRequestMethods: new Set(),
+          onTermination: (error) => Deferred.succeed(termination, error).pipe(Effect.asVoid),
+        });
+
+        const pending = yield* transport
+          .request("x/test", { hello: "world" })
+          .pipe(Effect.flip, Effect.orDie, Effect.forkScoped);
+        yield* Queue.take(output);
+
+        // Even right below the malformed-line circuit breaker, EOF mid-line must report process exit.
+        const priorBadLines = Array.from({ length: 15 }, (_, i) => `bad-${i}`).join("\n");
+        yield* Queue.offer(
+          input,
+          encoder.encode(`${priorBadLines}\n{"jsonrpc":"2.0","id":1,"result":`),
+        );
+        yield* Queue.end(input);
+
+        const error = yield* TestClock.withLive(
+          Deferred.await(termination).pipe(Effect.timeout("2 seconds")),
+        );
+        assert.strictEqual(error, processExit);
+        assert.strictEqual(yield* Fiber.join(pending), processExit);
+      }),
+  );
 });

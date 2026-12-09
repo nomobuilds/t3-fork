@@ -7,6 +7,7 @@ import {
   spawnMspConnection,
   type Connection,
   type ProcessExit,
+  type ProtocolError,
   type SpawnedMspConnection,
 } from "@muse-code/sdk";
 import type { RuntimeMode } from "@t3tools/contracts";
@@ -23,6 +24,160 @@ export class MuseSdkError extends Schema.TaggedError<MuseSdkError>()("MuseSdkErr
   override get message(): string {
     return `Muse SDK ${this.operation} failed.`;
   }
+}
+
+export const MUSE_MAX_CONSECUTIVE_MALFORMED_LINES = 16;
+
+export type MuseProtocolErrorClassification =
+  | {
+      readonly kind: "malformed-line";
+      readonly reason: "invalid-json" | "invalid-json-rpc";
+      readonly detail: string;
+      readonly lineBytes?: number;
+    }
+  | {
+      readonly kind: "eof-partial-line";
+      readonly detail: string;
+      readonly lineBytes?: number;
+    }
+  | {
+      readonly kind: "oversized-line";
+      readonly detail: string;
+      readonly maxBytes?: number;
+      readonly lineBytes?: number;
+    }
+  | {
+      readonly kind: "protocol-violation";
+      readonly detail: string;
+      readonly lineBytes?: number;
+    };
+
+const OVERSIZED_FRAME_PATTERN = /^inbound frame exceeds (\d+) bytes$/u;
+
+export function isMuseSdkProtocolError(error: unknown): error is ProtocolError {
+  return error instanceof Error && error.name === "ProtocolError";
+}
+
+export function classifyMuseProtocolError(error: unknown): MuseProtocolErrorClassification {
+  const rawMessage = error instanceof Error ? error.message : "";
+  const rawLine =
+    typeof error === "object" && error !== null && "line" in error && typeof error.line === "string"
+      ? error.line
+      : undefined;
+  const lineBytes = rawLine === undefined ? undefined : Buffer.byteLength(rawLine, "utf8");
+  const bytesMeta = lineBytes === undefined ? {} : { lineBytes };
+
+  if (rawMessage === "inbound frame ended without a newline") {
+    return {
+      kind: "eof-partial-line",
+      detail: "Muse output ended mid-line.",
+      ...bytesMeta,
+    };
+  }
+  const oversized = OVERSIZED_FRAME_PATTERN.exec(rawMessage);
+  if (oversized !== null) {
+    const maxBytes = Number(oversized[1]);
+    return {
+      kind: "oversized-line",
+      detail: `Muse output exceeded the maximum frame size (${oversized[1]} bytes).`,
+      ...(Number.isSafeInteger(maxBytes) ? { maxBytes } : {}),
+      ...bytesMeta,
+    };
+  }
+  if (rawMessage === "inbound frame is not valid JSON") {
+    return {
+      kind: "malformed-line",
+      reason: "invalid-json",
+      detail: "Muse emitted a non-JSON stdout line.",
+      ...bytesMeta,
+    };
+  }
+  if (rawMessage === "inbound frame is not a JSON-RPC 2.0 object") {
+    return {
+      kind: "malformed-line",
+      reason: "invalid-json-rpc",
+      detail: "Muse emitted a non-JSON-RPC stdout line.",
+      ...bytesMeta,
+    };
+  }
+  if (rawMessage === "connection reached EOF") {
+    return {
+      kind: "protocol-violation",
+      detail: "Muse connection closed unexpectedly.",
+      ...bytesMeta,
+    };
+  }
+  if (rawMessage === "connection is closed" || rawMessage === "connection closed") {
+    return {
+      kind: "protocol-violation",
+      detail: "Muse connection is closed.",
+      ...bytesMeta,
+    };
+  }
+  if (rawMessage.startsWith("response for unknown request id ")) {
+    return {
+      kind: "protocol-violation",
+      detail: "Muse returned a response for an unknown request.",
+      ...bytesMeta,
+    };
+  }
+  if (rawMessage === "initialize result has no schema fingerprint") {
+    return {
+      kind: "protocol-violation",
+      detail: "Muse initialize response omitted the schema fingerprint.",
+      ...bytesMeta,
+    };
+  }
+  if (
+    rawMessage === "server request id must be a positive integer" ||
+    rawMessage === "response has no usable id" ||
+    rawMessage === "response must carry exactly one of result or error" ||
+    rawMessage === "response result must be an object" ||
+    rawMessage === "error response has an invalid error object" ||
+    rawMessage === "MSP error response has no data.kind"
+  ) {
+    return {
+      kind: "protocol-violation",
+      detail: `Muse sent an invalid protocol frame (${rawMessage}).`,
+      ...bytesMeta,
+    };
+  }
+  return {
+    kind: "protocol-violation",
+    detail: "Muse protocol framing failed.",
+    ...bytesMeta,
+  };
+}
+
+/**
+ * Strips raw wire lines (`ProtocolError.line`) and untrusted framing messages so
+ * stdout contents never leak into user-visible errors or adapter payloads.
+ */
+export function sanitizeMuseSdkError(error: unknown): unknown {
+  if (isMuseSdkProtocolError(error)) {
+    const classified = classifyMuseProtocolError(error);
+    const sanitized = new Error(classified.detail);
+    sanitized.name = "MuseProtocolError";
+    return sanitized;
+  }
+  if (
+    error instanceof Error &&
+    "line" in error &&
+    typeof (error as { readonly line?: unknown }).line === "string"
+  ) {
+    const sanitized = new Error("Muse protocol framing failed.");
+    sanitized.name = error.name || "MuseProtocolError";
+    return sanitized;
+  }
+  if (error instanceof Error && error.cause !== undefined) {
+    const sanitizedCause = sanitizeMuseSdkError(error.cause);
+    if (sanitizedCause !== error.cause) {
+      const sanitized = new Error(error.message, { cause: sanitizedCause });
+      sanitized.name = error.name;
+      return sanitized;
+    }
+  }
+  return error;
 }
 
 export interface MuseSdkHost {
@@ -193,6 +348,26 @@ export async function createMuseSdkHost(
   const interrupted = new Promise<never>((_resolve, reject) => {
     rejectStartup = reject;
   });
+  let startupMalformedLines = 0;
+  handshake.onProtocolError?.((error) => {
+    const classified = classifyMuseProtocolError(error);
+    if (classified.kind === "eof-partial-line") {
+      return;
+    }
+    if (classified.kind === "malformed-line") {
+      startupMalformedLines += 1;
+      if (startupMalformedLines < MUSE_MAX_CONSECUTIVE_MALFORMED_LINES) {
+        return;
+      }
+      rejectStartup(
+        new Error(
+          `Muse emitted ${MUSE_MAX_CONSECUTIVE_MALFORMED_LINES} consecutive malformed stdout lines during startup.`,
+        ),
+      );
+      return;
+    }
+    rejectStartup(sanitizeMuseSdkError(error));
+  });
   options.signal?.addEventListener("abort", onAbort, { once: true });
   if (options.signal?.aborted) onAbort();
   const timer = setTimeout(
@@ -218,7 +393,7 @@ export async function createMuseSdkHost(
     };
   } catch (error) {
     await close();
-    throw error;
+    throw sanitizeMuseSdkError(error);
   } finally {
     clearTimeout(timer);
   }
@@ -247,7 +422,7 @@ export const createMuseSdkHostEffect = Effect.fn("createMuseSdkHostEffect")(func
       startup = createHost({ ...hostOptions, signal });
       return startup;
     },
-    catch: (cause) => new MuseSdkError({ operation: "start", cause }),
+    catch: (cause) => new MuseSdkError({ operation: "start", cause: sanitizeMuseSdkError(cause) }),
   }).pipe(
     Effect.onInterrupt(() =>
       Effect.promise(async () => {

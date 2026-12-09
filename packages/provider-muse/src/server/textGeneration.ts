@@ -15,9 +15,12 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import {
+  classifyMuseProtocolError,
   createMuseSdkHost,
   createMuseSdkHostEffect,
+  MUSE_MAX_CONSECUTIVE_MALFORMED_LINES,
   MuseSdkError,
+  sanitizeMuseSdkError,
   type MuseSdkHost,
 } from "./sdk.ts";
 import { museModelCapabilities, resolveMuseReasoningEffort } from "./modelCatalog.ts";
@@ -154,7 +157,9 @@ async function generateMuseText(
       });
     }
   };
+  let consecutiveMalformedLines = 0;
   host.connection.onNotification((notification) => {
+    consecutiveMalformedLines = 0;
     try {
       if (notification.method === "item/completed" || notification.method === "item/updated") {
         const { item, sessionId: itemSessionId } = decodeItem(notification.params);
@@ -197,7 +202,25 @@ async function generateMuseText(
       rejectCompletion(error);
     }
   });
-  host.connection.onProtocolError(rejectCompletion);
+  host.connection.onProtocolError((error) => {
+    const classified = classifyMuseProtocolError(error);
+    if (classified.kind === "eof-partial-line") {
+      return;
+    }
+    if (classified.kind === "malformed-line") {
+      consecutiveMalformedLines += 1;
+      if (consecutiveMalformedLines < MUSE_MAX_CONSECUTIVE_MALFORMED_LINES) {
+        return;
+      }
+      rejectCompletion(
+        new Error(
+          `Muse emitted ${MUSE_MAX_CONSECUTIVE_MALFORMED_LINES} consecutive malformed stdout lines.`,
+        ),
+      );
+      return;
+    }
+    rejectCompletion(sanitizeMuseSdkError(error));
+  });
   host.connection.onServerRequest(async () => {
     const error = new Error("T3 Code text generation cannot approve interactive requests.");
     rejectCompletion(error);
@@ -222,6 +245,7 @@ async function generateMuseText(
       }),
     );
     sessionId = started.session.sessionId;
+    consecutiveMalformedLines = 0;
     const acknowledged = host.connection.command(
       "turn/start",
       {
@@ -303,7 +327,8 @@ export const makeMuseTextGeneration = Effect.fn("makeMuseTextGeneration")(functi
             reasoningEffort,
             signal,
           ),
-        catch: (cause) => new MuseSdkError({ operation: "generate text", cause }),
+        catch: (cause) =>
+          new MuseSdkError({ operation: "generate text", cause: sanitizeMuseSdkError(cause) }),
       });
     }).pipe(
       Effect.scoped,

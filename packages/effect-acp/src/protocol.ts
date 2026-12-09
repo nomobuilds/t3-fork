@@ -76,6 +76,8 @@ export interface AcpPatchedProtocolOptions {
   readonly stdio: AcpStdio;
   readonly terminationError?: Effect.Effect<AcpError.AcpError>;
   readonly serverRequestMethods: ReadonlySet<string>;
+  readonly maxIncomingMessageBytes?: number;
+  readonly maxConsecutiveMalformedLines?: number;
   readonly logIncoming?: boolean;
   readonly logOutgoing?: boolean;
   readonly logger?: (event: AcpProtocolLogEvent) => Effect.Effect<void, never>;
@@ -198,51 +200,170 @@ const decodeSessionUpdate = Schema.decodeUnknownEffect(
 const decodeElicitationComplete = Schema.decodeUnknownEffect(
   AcpSchema.CompleteElicitationNotification,
 );
-const parserFactory = RpcSerialization.ndJsonRpc();
-// ndJsonRpc skips lines that are not JSON. A malformed agent line has to end the
-// session, so frames are split here and each nonblank one goes through the strict codec.
-const makeStrictNdJsonRpcParser = () => {
-  const codec = RpcSerialization.jsonRpc().makeUnsafe();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  const decodeLine = (line: string): ReadonlyArray<AcpDecodedWireMessage> =>
-    codec.decode(line).map((message) => ({
-      message: normalizeAcpJsonRpcError(
-        message as RpcMessage.FromClientEncoded | RpcMessage.FromServerEncoded,
-      ),
-      lineLength: line.length,
-    }));
+// Bound JSONL lines incrementally on incoming bytes before joining or parsing; LF/CR delimiters are excluded.
+export const MAX_INCOMING_MESSAGE_BYTES = 128 * 1024 * 1024;
+export const MAX_CONSECUTIVE_MALFORMED_LINES = 16;
+const MALFORMED_LINE_LOG_INTERVAL_MS = 10_000;
+
+const parserFactory = RpcSerialization.ndJsonRpc({ controlMessages: false });
+
+type ParsedIncomingLine =
+  | { readonly _tag: "Message"; readonly message: AcpDecodedWireMessage }
+  | {
+      readonly _tag: "Malformed";
+      readonly reason: "invalid-json" | "invalid-json-rpc-frame";
+    }
+  | {
+      readonly _tag: "Fatal";
+      readonly reason: "unsupported-batch-frame" | "unsupported-defect-frame";
+      readonly error: AcpError.AcpProtocolParseError;
+    };
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isJsonRpcFrameObject(value: unknown): value is Record<string, unknown> {
+  if (!isPlainRecord(value) || value.jsonrpc !== "2.0") return false;
+  if (Object.hasOwn(value, "method")) {
+    return typeof value.method === "string";
+  }
+  return Object.hasOwn(value, "result") || Object.hasOwn(value, "error");
+}
+
+function parseIncomingJsonRpcLine(line: string): ParsedIncomingLine {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return { _tag: "Malformed", reason: "invalid-json" };
+  }
+
+  if (Array.isArray(parsed)) {
+    if (parsed.some((item) => isJsonRpcFrameObject(item))) {
+      return {
+        _tag: "Fatal",
+        reason: "unsupported-batch-frame",
+        error: new AcpError.AcpProtocolParseError({
+          operation: "decode-wire-message",
+          issueSummary: "JSON-RPC batch frames are not supported",
+          cause: "JSON-RPC batch frames are not supported",
+        }),
+      };
+    }
+    return { _tag: "Malformed", reason: "invalid-json-rpc-frame" };
+  }
+
+  if (!isJsonRpcFrameObject(parsed)) {
+    return { _tag: "Malformed", reason: "invalid-json-rpc-frame" };
+  }
+
+  if (
+    Object.hasOwn(parsed, "id") &&
+    parsed.id !== undefined &&
+    parsed.id !== null &&
+    typeof parsed.id !== "string" &&
+    !(typeof parsed.id === "number" && Number.isFinite(parsed.id))
+  ) {
+    return { _tag: "Malformed", reason: "invalid-json-rpc-frame" };
+  }
+
+  const requestId = (parsed.id as string | number | null | undefined) ?? "";
+
+  if (Object.hasOwn(parsed, "method")) {
+    const hasId = Object.hasOwn(parsed, "id") && parsed.id !== null && parsed.id !== undefined;
+    const message: RpcMessage.RequestEncoded = {
+      _tag: "Request",
+      id: requestId,
+      tag: parsed.method as string,
+      payload: parsed.params ?? null,
+      headers: Array.isArray(parsed.headers) ? parsed.headers : [],
+      ...(hasId ? {} : { isNotification: true }),
+      ...(parsed.discard === true ? { discard: true } : {}),
+      ...(typeof parsed.spanId === "string"
+        ? {
+            traceId: parsed.traceId as string,
+            spanId: parsed.spanId,
+            sampled: parsed.sampled as boolean,
+          }
+        : {}),
+    } as RpcMessage.RequestEncoded;
+    return { _tag: "Message", message: { message, lineLength: line.length } };
+  }
+
+  const hasError =
+    Object.hasOwn(parsed, "error") && parsed.error !== null && parsed.error !== undefined;
+  if (hasError) {
+    if (!isPlainRecord(parsed.error)) {
+      return { _tag: "Malformed", reason: "invalid-json-rpc-frame" };
+    }
+    if (parsed.error._tag === "Defect") {
+      return {
+        _tag: "Fatal",
+        reason: "unsupported-defect-frame",
+        error: new AcpError.AcpProtocolParseError({
+          operation: "decode-wire-message",
+          issueSummary: "unexpected JSON-RPC Defect payload",
+          cause: "Unexpected JSON-RPC Defect payload",
+        }),
+      };
+    }
+  }
+
+  if (Object.hasOwn(parsed, "chunk") && parsed.chunk === true) {
+    if (!Array.isArray(parsed.result) || parsed.result.length === 0) {
+      return { _tag: "Malformed", reason: "invalid-json-rpc-frame" };
+    }
+    const [first, ...rest] = parsed.result as ReadonlyArray<unknown>;
+    const message: RpcMessage.ResponseChunkEncoded = {
+      _tag: "Chunk",
+      requestId,
+      values: [first, ...rest],
+    };
+    return { _tag: "Message", message: { message, lineLength: line.length } };
+  }
+
+  const errorObject = hasError ? (parsed.error as Record<string, unknown>) : undefined;
+  const exitMessage: RpcMessage.ResponseExitEncoded = {
+    _tag: "Exit",
+    requestId,
+    exit:
+      errorObject !== undefined
+        ? {
+            _tag: "Failure",
+            cause:
+              errorObject._tag === "Cause" && Array.isArray(errorObject.data)
+                ? (errorObject.data as RpcMessage.ResponseExitEncoded["exit"] extends {
+                    readonly _tag: "Failure";
+                    readonly cause: infer C;
+                  }
+                    ? C
+                    : never)
+                : [{ _tag: "Fail", error: errorObject }],
+          }
+        : {
+            _tag: "Success",
+            value: parsed.result,
+          },
+  };
   return {
-    // Every message in a batch line is charged the whole line.
-    decode: (bytes: Uint8Array | string): ReadonlyArray<AcpDecodedWireMessage> => {
-      const chunk = typeof bytes === "string" ? bytes : decoder.decode(bytes, { stream: true });
-      const lastNewline = chunk.lastIndexOf("\n");
-      // Splitting the whole buffer per chunk is quadratic for multi-megabyte lines.
-      if (lastNewline === -1) {
-        buffer += chunk;
-        return [];
-      }
-      const lines = (buffer + chunk.slice(0, lastNewline)).split("\n");
-      buffer = chunk.slice(lastNewline + 1);
-      return lines.flatMap((line) => (line.trim() === "" ? [] : decodeLine(line)));
+    _tag: "Message",
+    message: {
+      message: normalizeAcpJsonRpcError(exitMessage),
+      lineLength: line.length,
     },
-    // A truncated final line is left to the exit status, which explains a crash better.
-    end: (): ReadonlyArray<AcpDecodedWireMessage> => {
-      const line = buffer + decoder.decode();
-      buffer = "";
-      try {
-        return line.trim() === "" ? [] : decodeLine(line);
-      } catch {
-        return [];
-      }
-    },
-    encode: (response: Parameters<typeof codec.encode>[0]) => {
-      const encoded = codec.encode(response);
-      if (encoded === undefined) return undefined;
-      const json = typeof encoded === "string" ? encoded : new TextDecoder().decode(encoded);
-      if (!json.includes('"_tag":"Cause"')) return `${json}\n`;
-      return `${JSON.stringify(normalizeOutgoingFrame(JSON.parse(json)))}\n`;
-    },
+  };
+}
+
+const makeOutgoingJsonRpcEncoder = () => {
+  // Never feed incoming frames to this codec so its internal batch map stays empty.
+  const codec = RpcSerialization.jsonRpc({ controlMessages: false }).makeUnsafe();
+  return (response: Parameters<typeof codec.encode>[0]) => {
+    const encoded = codec.encode(response);
+    if (encoded === undefined) return undefined;
+    const json = typeof encoded === "string" ? encoded : new TextDecoder().decode(encoded);
+    if (!json.includes('"_tag":"Cause"')) return `${json}\n`;
+    return `${JSON.stringify(normalizeOutgoingFrame(JSON.parse(json)))}\n`;
   };
 };
 const isCauseResponse = Schema.is(
@@ -336,7 +457,16 @@ function normalizeAcpJsonRpcError(
 export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(function* (
   options: AcpPatchedProtocolOptions,
 ): Effect.fn.Return<AcpPatchedProtocol, never, Scope.Scope> {
-  const parser = makeStrictNdJsonRpcParser();
+  const encodeOutgoing = makeOutgoingJsonRpcEncoder();
+  const maxIncomingMessageBytes = options.maxIncomingMessageBytes ?? MAX_INCOMING_MESSAGE_BYTES;
+  const maxConsecutiveMalformedLines =
+    options.maxConsecutiveMalformedLines ?? MAX_CONSECUTIVE_MALFORMED_LINES;
+  const lineDecoder = new TextDecoder();
+  const pendingChunks: Array<Uint8Array> = [];
+  let pendingBytes = 0;
+  let consecutiveMalformedLines = 0;
+  let lastMalformedLineWarnAt: number | undefined;
+  let suppressedMalformedLineWarnings = 0;
   const serverQueue = yield* Queue.unbounded<RpcMessage.FromClientEncoded>();
   const clientQueue = yield* Queue.unbounded<RpcMessage.FromServerEncoded>();
   const rawNotifications = yield* Queue.unbounded<AcpBufferedRawNotification, Cause.Done<void>>();
@@ -399,7 +529,7 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
           : undefined;
     const requestId = encodedRequestId === "" ? undefined : encodedRequestId;
     const encoded = yield* Effect.try({
-      try: () => parser.encode(message),
+      try: () => encodeOutgoing(message),
       catch: (cause) => AcpError.AcpProtocolParseError.fromEncodingError(method, requestId, cause),
     });
 
@@ -828,6 +958,13 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
           }),
         );
       case "Defect":
+        return Effect.fail(
+          new AcpError.AcpProtocolParseError({
+            operation: "decode-wire-message",
+            issueSummary: "unexpected JSON-RPC Defect payload",
+            cause: "Unexpected JSON-RPC Defect payload",
+          }),
+        );
       case "ClientProtocolError":
       case "Pong":
         return Queue.offer(clientQueue, message).pipe(Effect.asVoid);
@@ -839,52 +976,195 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
     }
   };
 
-  yield* options.stdio.stdin.pipe(
-    Stream.runForEach((data) =>
-      (options.logIncoming
-        ? logProtocol({
+  const makeOversizedMessageError = () =>
+    new AcpError.AcpTransportError({
+      operation: "read-input-stream",
+      detail: `Incoming ACP message exceeded maximum size of ${maxIncomingMessageBytes} bytes`,
+      cause: `Incoming ACP message exceeded ${maxIncomingMessageBytes} bytes`,
+    });
+
+  const processLine = Effect.fnUntraced(function* (
+    line: string,
+    lineBytes: number,
+    atEof: boolean,
+  ): Effect.fn.Return<void, AcpError.AcpError> {
+    if (line.trim() === "") {
+      return;
+    }
+
+    const parsed = parseIncomingJsonRpcLine(line);
+    switch (parsed._tag) {
+      case "Message": {
+        consecutiveMalformedLines = 0;
+        if (options.logIncoming) {
+          yield* logProtocol({
             direction: "incoming",
             stage: "raw",
-            payload: typeof data === "string" ? data : new TextDecoder().decode(data),
-          })
-        : Effect.void
-      ).pipe(
-        Effect.flatMap(() =>
-          Effect.try({
-            try: () => parser.decode(data),
-            catch: (cause) =>
-              new AcpError.AcpProtocolParseError({
-                operation: "decode-wire-message",
-                cause,
-              }),
-          }),
-        ),
-        Effect.tap((decoded) =>
-          options.logIncoming
-            ? logProtocol({
-                direction: "incoming",
-                stage: "decoded",
-                payload: decoded.map(({ message }) => message),
-              })
-            : Effect.void,
-        ),
-        Effect.tapErrorTag("AcpProtocolParseError", (error) =>
-          logProtocol({
+            payload: `${line}\n`,
+          });
+          yield* logProtocol({
             direction: "incoming",
-            stage: "decode_failed",
-            payload: decodeFailureDiagnostics(error),
-          }),
-        ),
-        Effect.flatMap((decoded) =>
-          Effect.forEach(decoded, routeDecodedMessage, {
-            discard: true,
-          }),
-        ),
-      ),
-    ),
-    Effect.andThen(
-      Effect.suspend(() => Effect.forEach(parser.end(), routeDecodedMessage, { discard: true })),
-    ),
+            stage: "decoded",
+            payload: [parsed.message.message],
+          });
+        }
+        yield* routeDecodedMessage(parsed.message);
+        return;
+      }
+      case "Malformed": {
+        // A truncated final line at EOF is left to process exit status, which explains a crash better.
+        if (atEof) {
+          return;
+        }
+        consecutiveMalformedLines += 1;
+        const diagnostics = {
+          operation: "decode-wire-message" as const,
+          reason: parsed.reason,
+          lineBytes,
+          consecutiveMalformedLines,
+        };
+        yield* logProtocol({
+          direction: "incoming",
+          stage: "decode_failed",
+          payload: diagnostics,
+        });
+        const now = yield* Clock.currentTimeMillis;
+        if (
+          lastMalformedLineWarnAt === undefined ||
+          now - lastMalformedLineWarnAt >= MALFORMED_LINE_LOG_INTERVAL_MS
+        ) {
+          const suppressedWarnings = suppressedMalformedLineWarnings;
+          lastMalformedLineWarnAt = now;
+          suppressedMalformedLineWarnings = 0;
+          yield* Effect.logWarning("Skipped a malformed ACP stdout line").pipe(
+            Effect.annotateLogs({
+              ...diagnostics,
+              ...(suppressedWarnings > 0 ? { suppressedWarnings } : {}),
+            }),
+          );
+        } else {
+          suppressedMalformedLineWarnings += 1;
+        }
+        if (consecutiveMalformedLines >= maxConsecutiveMalformedLines) {
+          return yield* new AcpError.AcpProtocolParseError({
+            operation: "decode-wire-message",
+            issueSummary: `exceeded ${maxConsecutiveMalformedLines} consecutive malformed stdout lines`,
+            cause: `Exceeded ${maxConsecutiveMalformedLines} consecutive malformed stdout lines`,
+          });
+        }
+        return;
+      }
+      case "Fatal": {
+        if (atEof) {
+          return;
+        }
+        yield* logProtocol({
+          direction: "incoming",
+          stage: "decode_failed",
+          payload: decodeFailureDiagnostics(parsed.error),
+        });
+        return yield* parsed.error;
+      }
+    }
+  });
+
+  const processChunk = Effect.fnUntraced(function* (
+    data: Uint8Array,
+  ): Effect.fn.Return<void, AcpError.AcpError> {
+    let offset = 0;
+    while (offset < data.byteLength) {
+      const newline = data.indexOf(0x0a, offset);
+      if (newline === -1) {
+        const fragmentLength = data.byteLength - offset;
+        const trailingCr = fragmentLength > 0 && data[data.byteLength - 1] === 0x0d ? 1 : 0;
+        if (pendingBytes + fragmentLength - trailingCr > maxIncomingMessageBytes) {
+          pendingChunks.length = 0;
+          pendingBytes = 0;
+          return yield* makeOversizedMessageError();
+        }
+        pendingChunks.push(offset === 0 ? data : data.subarray(offset));
+        pendingBytes += fragmentLength;
+        return;
+      }
+
+      const fragmentLength = newline - offset;
+      const stripTrailingCr =
+        fragmentLength > 0
+          ? data[newline - 1] === 0x0d
+          : pendingChunks.length > 0 &&
+            pendingChunks[pendingChunks.length - 1]![
+              pendingChunks[pendingChunks.length - 1]!.byteLength - 1
+            ] === 0x0d;
+      const lineBytes = pendingBytes + fragmentLength - (stripTrailingCr ? 1 : 0);
+      if (lineBytes > maxIncomingMessageBytes) {
+        pendingChunks.length = 0;
+        pendingBytes = 0;
+        return yield* makeOversizedMessageError();
+      }
+
+      let line: string;
+      if (pendingChunks.length === 0) {
+        const end = stripTrailingCr ? newline - 1 : newline;
+        line = lineDecoder.decode(data.subarray(offset, end));
+      } else {
+        const joined = new Uint8Array(lineBytes);
+        let cursor = 0;
+        for (const part of pendingChunks) {
+          const copyLength = Math.min(part.byteLength, lineBytes - cursor);
+          if (copyLength > 0) {
+            joined.set(
+              copyLength === part.byteLength ? part : part.subarray(0, copyLength),
+              cursor,
+            );
+            cursor += copyLength;
+          }
+        }
+        const remaining = lineBytes - cursor;
+        if (remaining > 0) {
+          joined.set(data.subarray(offset, offset + remaining), cursor);
+        }
+        pendingChunks.length = 0;
+        pendingBytes = 0;
+        line = lineDecoder.decode(joined);
+      }
+
+      yield* processLine(line, lineBytes, false);
+      offset = newline + 1;
+    }
+  });
+
+  const flushTrailingLine = Effect.fnUntraced(function* (): Effect.fn.Return<
+    void,
+    AcpError.AcpError
+  > {
+    if (pendingBytes === 0) {
+      return;
+    }
+    const totalBytes = pendingBytes;
+    const joined =
+      pendingChunks.length === 1
+        ? pendingChunks[0]!
+        : (() => {
+            const out = new Uint8Array(totalBytes);
+            let cursor = 0;
+            for (const part of pendingChunks) {
+              out.set(part, cursor);
+              cursor += part.byteLength;
+            }
+            return out;
+          })();
+    pendingChunks.length = 0;
+    pendingBytes = 0;
+    if (totalBytes > maxIncomingMessageBytes) {
+      return;
+    }
+    const line = lineDecoder.decode(joined);
+    yield* processLine(line, totalBytes, true);
+  });
+
+  yield* options.stdio.stdin.pipe(
+    Stream.runForEach(processChunk),
+    Effect.andThen(flushTrailingLine()),
     // Anything that ends the reader, including a defect in a callback it runs,
     // terminates the connection so pending requests fail instead of hanging.
     Effect.matchCauseEffect({
