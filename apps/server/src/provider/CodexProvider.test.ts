@@ -1,22 +1,31 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { CodexSettings } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import {
   applyPreferredCodexDefaultModel,
+  checkCodexProviderStatus,
   codexCustomEndpoint,
   codexRoutesSpendNativeQuota,
   makeCodexSkillsProbe,
   mapCodexModelCapabilities,
+  readCodexModelsCacheFetchedAt,
 } from "./CodexProvider.ts";
 
 function makeFakeCodexAppServers() {
@@ -315,3 +324,201 @@ it("reports native quota only for an OpenAI login on a native route", () => {
   assert.strictEqual(codexCustomEndpoint({ openai_base_url: "https://chatgpt.com/x" }), undefined);
   assert.strictEqual(codexCustomEndpoint({}), undefined);
 });
+
+it.effect(
+  "reads the newest fetched_at across models_cache.json and originator-partitioned caches",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const codexHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-models-cache-" });
+
+      assert.isNaN(yield* readCodexModelsCacheFetchedAt(codexHome));
+
+      const olderIso = "2026-09-24T10:00:00.000Z";
+      const newerIso = "2026-09-24T12:00:00.000Z";
+
+      yield* fs.writeFileString(
+        path.join(codexHome, "models_cache.json"),
+        JSON.stringify({ fetched_at: olderIso }),
+      );
+      assert.strictEqual(yield* readCodexModelsCacheFetchedAt(codexHome), Date.parse(olderIso));
+
+      // Ignore non-matching atomic temp files and corrupt cache files.
+      yield* fs.writeFileString(
+        path.join(codexHome, "models_cache.t3_code.json.tmp"),
+        JSON.stringify({ fetched_at: "2026-09-25T00:00:00.000Z" }),
+      );
+      yield* fs.writeFileString(path.join(codexHome, "models_cache.broken.json"), "{not-json");
+      assert.strictEqual(yield* readCodexModelsCacheFetchedAt(codexHome), Date.parse(olderIso));
+
+      // Originator-partitioned cache supersedes the older legacy file.
+      yield* fs.writeFileString(
+        path.join(codexHome, "models_cache.t3_code.json"),
+        JSON.stringify({ fetched_at: newerIso }),
+      );
+      assert.strictEqual(yield* readCodexModelsCacheFetchedAt(codexHome), Date.parse(newerIso));
+
+      // Works even when legacy models_cache.json does not exist at all.
+      yield* fs.remove(path.join(codexHome, "models_cache.json"));
+      assert.strictEqual(yield* readCodexModelsCacheFetchedAt(codexHome), Date.parse(newerIso));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+const decodeCodexSettings = Schema.decodeSync(CodexSettings);
+
+it.effect(
+  "detects originator-partitioned models_cache refresh without stalling for 3 seconds",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const codexHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-cache-poll-" });
+
+      // Seed an outdated legacy models_cache.json so only the partitioned file proves a refresh.
+      const now = yield* DateTime.now;
+      const staleIso = DateTime.formatIso(DateTime.subtract(now, { minutes: 1 }));
+      const freshIso = DateTime.formatIso(DateTime.add(now, { seconds: 1 }));
+      yield* fs.writeFileString(
+        path.join(codexHome, "models_cache.json"),
+        JSON.stringify({ fetched_at: staleIso }),
+      );
+
+      let modelListCalls = 0;
+      const spawner = ChildProcessSpawner.make((command) =>
+        Effect.gen(function* () {
+          if (ChildProcess.isStandardCommand(command) && command.command === "pgrep") {
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(900_000_101),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
+              exitStatus: Effect.succeed({
+                _tag: "Exited",
+                code: ChildProcessSpawner.ExitCode(1),
+              }),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.drain,
+              stdout: Stream.empty,
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            });
+          }
+          const output = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+          const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+          const close = Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0)).pipe(
+            Effect.andThen(Queue.end(output)),
+            Effect.asVoid,
+          );
+          const respond = (id: unknown, result: unknown) =>
+            Queue.offer(output, new TextEncoder().encode(`${JSON.stringify({ id, result })}\n`));
+          return ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(900_000_100),
+            exitCode: Deferred.await(exited),
+            exitStatus: Effect.map(Deferred.await(exited), (code) => ({ _tag: "Exited", code })),
+            isRunning: Effect.map(Deferred.isDone(exited), (done) => !done),
+            kill: () => close,
+            unref: Effect.succeed(Effect.void),
+            stdin: Sink.forEach((chunk: string | Uint8Array) =>
+              Effect.forEach(
+                (typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk))
+                  .split("\n")
+                  .filter(Boolean),
+                (line) => {
+                  const frame = JSON.parse(line) as {
+                    readonly id?: number;
+                    readonly method: string;
+                  };
+                  if (frame.id === undefined) return Effect.void;
+                  switch (frame.method) {
+                    case "initialize":
+                      return respond(frame.id, {
+                        codexHome,
+                        platformFamily: "unix",
+                        platformOs: "linux",
+                        userAgent: "codex/0.166.0",
+                      });
+                    case "account/read":
+                      return respond(frame.id, {
+                        account: { type: "chatgpt", email: "user@example.com", planType: "pro" },
+                        requiresOpenaiAuth: true,
+                      });
+                    case "skills/list":
+                      return respond(frame.id, { data: [] });
+                    case "config/read":
+                      return respond(frame.id, { config: {} });
+                    case "account/rateLimits/read":
+                      return respond(frame.id, {
+                        rateLimits: {
+                          primary: null,
+                          secondary: null,
+                          credits: null,
+                          planType: "pro",
+                        },
+                      });
+                    case "model/list": {
+                      modelListCalls += 1;
+                      const modelSlug = modelListCalls === 1 ? "gpt-stale" : "gpt-fresh";
+                      const writeCache =
+                        modelListCalls === 1
+                          ? fs.writeFileString(
+                              path.join(codexHome, "models_cache.t3_code.json"),
+                              JSON.stringify({ fetched_at: freshIso }),
+                            )
+                          : Effect.void;
+                      return writeCache.pipe(
+                        Effect.andThen(
+                          respond(frame.id, {
+                            data: [
+                              {
+                                id: modelSlug,
+                                model: modelSlug,
+                                displayName: modelSlug,
+                                description: "",
+                                hidden: false,
+                                isDefault: true,
+                                defaultReasoningEffort: "medium",
+                                supportedReasoningEfforts: [],
+                              },
+                            ],
+                            nextCursor: null,
+                          }),
+                        ),
+                      );
+                    }
+                    default:
+                      return respond(frame.id, {});
+                  }
+                },
+                { discard: true },
+              ),
+            ),
+            stdout: Stream.fromQueue(output),
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+          });
+        }),
+      );
+
+      // Completes without advancing TestClock by the 3-second catalog refresh timeout.
+      const status = yield* checkCodexProviderStatus(
+        decodeCodexSettings({ enabled: true, homePath: codexHome }),
+        undefined,
+        {},
+      ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+
+      assert.strictEqual(modelListCalls, 2);
+      assert.deepStrictEqual(
+        status.models.map((model) => model.slug),
+        ["gpt-fresh"],
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(NodeServices.layer),
+      Effect.provideService(HostProcess.Platform, "linux"),
+    ),
+);

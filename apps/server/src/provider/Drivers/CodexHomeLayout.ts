@@ -30,12 +30,19 @@ const KNOWN_SHARED_DIRECTORIES = [
 ] as const;
 
 // auth.lock guards the shadow home's private auth.json.
-const PRIVATE_ENTRY_NAMES = new Set(["auth.json", "auth.lock", "models_cache.json"]);
+const PRIVATE_ENTRY_NAMES = new Set(["auth.json", "auth.lock"]);
+export const CODEX_MODELS_CACHE_FILE_NAME = "models_cache.json";
 // Codex writes originator-partitioned catalogs as models_cache.<originator>.json.
 const PARTITIONED_MODELS_CACHE_PATTERN = /^models_cache\.[^.]+\.json$/;
 
+export function isCodexModelsCacheFileName(entryName: string): boolean {
+  return (
+    entryName === CODEX_MODELS_CACHE_FILE_NAME || PARTITIONED_MODELS_CACHE_PATTERN.test(entryName)
+  );
+}
+
 function isPrivateEntryName(entryName: string): boolean {
-  return PRIVATE_ENTRY_NAMES.has(entryName) || PARTITIONED_MODELS_CACHE_PATTERN.test(entryName);
+  return PRIVATE_ENTRY_NAMES.has(entryName) || isCodexModelsCacheFileName(entryName);
 }
 
 // Finder maintains metadata separately for each directory, including shadow homes.

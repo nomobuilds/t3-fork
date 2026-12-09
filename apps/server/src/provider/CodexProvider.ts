@@ -52,6 +52,10 @@ import {
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import {
+  CODEX_MODELS_CACHE_FILE_NAME,
+  isCodexModelsCacheFileName,
+} from "./Drivers/CodexHomeLayout.ts";
+import {
   codexRateLimitsFailureMessage,
   codexRateLimitsToLimits,
   type CodexRateLimitSnapshot,
@@ -538,18 +542,37 @@ const decodeCodexModelsCacheStamp = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ fetched_at: Schema.String })),
 );
 
-const readCodexModelsCacheFetchedAt = Effect.fn("readCodexModelsCacheFetchedAt")(function* (
+export const readCodexModelsCacheFetchedAt = Effect.fn("readCodexModelsCacheFetchedAt")(function* (
   codexHome: string,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const text = yield* fileSystem
-    .readFileString(path.join(codexHome, "models_cache.json"))
-    .pipe(Effect.option);
-  return Option.flatMap(text, decodeCodexModelsCacheStamp).pipe(
-    Option.flatMap((stamp) => DateTime.make(stamp.fetched_at)),
-    Option.match({ onNone: () => Number.NaN, onSome: DateTime.toEpochMillis }),
+  const entries = yield* fileSystem.readDirectory(codexHome).pipe(
+    Effect.map((names) => names.filter(isCodexModelsCacheFileName)),
+    Effect.orElseSucceed((): ReadonlyArray<string> => [CODEX_MODELS_CACHE_FILE_NAME]),
   );
+  if (entries.length === 0) return Number.NaN;
+  const timestamps = yield* Effect.forEach(
+    entries,
+    (entryName) =>
+      fileSystem.readFileString(path.join(codexHome, entryName)).pipe(
+        Effect.option,
+        Effect.map((text) =>
+          Option.flatMap(text, decodeCodexModelsCacheStamp).pipe(
+            Option.flatMap((stamp) => DateTime.make(stamp.fetched_at)),
+            Option.match({ onNone: () => Number.NaN, onSome: DateTime.toEpochMillis }),
+          ),
+        ),
+      ),
+    { concurrency: "unbounded" },
+  );
+  let latest = Number.NaN;
+  for (const timestamp of timestamps) {
+    if (!Number.isNaN(timestamp) && (Number.isNaN(latest) || timestamp > latest)) {
+      latest = timestamp;
+    }
+  }
+  return latest;
 });
 
 const withCodexDiscoveryDeadline = Effect.fnUntraced(function* <A, E, R>(

@@ -41,6 +41,8 @@ const DRIVER = ProviderDriverKind.make("codex");
 const STAGING_STALE_AFTER_MS = 24 * 60 * 60_000;
 const UPDATE_CHECK_INTERVAL_MS = 60 * 60_000;
 const UPDATE_CHECK_TIMEOUT = "20 seconds";
+const COMMAND_FORCE_KILL_AFTER = "2 seconds";
+const VERSION_PROBE_TIMEOUT = "5 seconds";
 const UPSTREAM_LATEST_URL = "https://registry.npmjs.org/@openai/codex/latest";
 const UPSTREAM_RELEASES_URL = "https://github.com/openai/codex/releases/download";
 // An upstream release has no recorded size; current packages are about 160 MB.
@@ -420,7 +422,10 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
       Effect.provideService(HostProcess.Platform, platform),
     );
     const child = yield* spawner.spawn(
-      ChildProcess.make(resolved.command, resolved.args, { shell: resolved.shell }),
+      ChildProcess.make(resolved.command, resolved.args, {
+        shell: resolved.shell,
+        forceKillAfter: COMMAND_FORCE_KILL_AFTER,
+      }),
     );
     const [output, , exitCode] = yield* Effect.all(
       [
@@ -516,7 +521,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
           yield* runCommand(executablePath, ["app-server", "--help"]);
           return parsed;
         }).pipe(
-          Effect.timeout("5 seconds"),
+          Effect.timeout(VERSION_PROBE_TIMEOUT),
           Effect.orElseSucceed(() => null),
         ),
       });
@@ -571,7 +576,17 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
     options.validate ??
     Effect.fn("CodexInstallation.validate")(
       function* (executable: CodexExecutable, version: string) {
-        const output = yield* runCommand(executable.executablePath, ["--version"]);
+        const output = yield* runCommand(executable.executablePath, ["--version"]).pipe(
+          Effect.timeout(VERSION_PROBE_TIMEOUT),
+          Effect.catchTags({
+            TimeoutError: (cause) =>
+              installationError(
+                "verify",
+                "The downloaded Codex runtime timed out while verifying its version.",
+                cause,
+              ),
+          }),
+        );
         if (output.trim() !== `codex-cli ${version}`)
           return yield* installationError(
             "verify",

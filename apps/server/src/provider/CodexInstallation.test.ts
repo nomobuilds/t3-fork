@@ -4,6 +4,7 @@ import * as Layer from "effect/Layer";
 import * as ModelManifest from "./ModelManifest.ts";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as Digest from "effect/crypto/Digest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -12,8 +13,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
@@ -33,6 +36,7 @@ const asset = {
 const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
   input: {
     options?: Partial<CodexInstallation.CodexInstallationOptions>;
+    defaultValidate?: boolean;
     manifestCurrent?: Effect.Effect<ModelManifest.ModelManifestData>;
     body?: Stream.Stream<Uint8Array, HttpClientError.HttpClientError>;
     downloadStatus?: number;
@@ -90,7 +94,7 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
   const installation = yield* CodexInstallation.makeCodexInstallation({
     baseDir,
     releaseAsset: { ...asset, sha256 },
-    validate: () => Effect.void,
+    ...(input.defaultValidate ? {} : { validate: () => Effect.void }),
     ...input.options,
   }).pipe(
     Effect.provideService(ModelManifest.ModelManifest, {
@@ -662,5 +666,91 @@ it.effect("returns a managed install the manifest withdraws to the pinned releas
       version: "0.156.1",
     });
     expect((yield* h.installation.resolve()).version).toBe("0.156.1");
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+const windowsHost = HostProcess.Platform.defaultValue() === "win32";
+
+// The `#!/bin/sh` shim uses POSIX `trap` and `exec sleep`.
+it.live.skipIf(windowsHost)(
+  "force-kills a SIGTERM-ignoring local codex shim instead of hanging startup",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-sigterm-shim-" });
+      const localDirectory = `${baseDir}/local`;
+      const localBinaryPath = `${localDirectory}/codex`;
+      const pidFile = `${baseDir}/shim.pid`;
+      yield* fs.makeDirectory(localDirectory, { recursive: true });
+      yield* fs.writeFileString(
+        localBinaryPath,
+        `#!/bin/sh\ntrap '' TERM\nprintf '%s\\n' "$$" > '${pidFile}'\nexec sleep 60\n`,
+        { mode: 0o755 },
+      );
+
+      const startedAt = yield* Clock.currentTimeMillis;
+      const h = yield* makeHarness({ baseDir, local: { version: "0.156.1" } });
+      const elapsedMs = (yield* Clock.currentTimeMillis) - startedAt;
+
+      expect((yield* h.installation.state).installedVersion).toBeNull();
+      expect(elapsedMs).toBeLessThan(20_000);
+      const pid = Number((yield* fs.readFileString(pidFile)).trim());
+      expect(Number.isInteger(pid) && pid > 0).toBe(true);
+      expect(() => process.kill(pid, 0)).toThrow();
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("times out default validate --version with forceKillAfter instead of hanging", () =>
+  Effect.gen(function* () {
+    const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const validateStarted = yield* Deferred.make<void>();
+    const validateKilled = yield* Deferred.make<void>();
+    const observedForceKillAfter: Array<unknown> = [];
+
+    const spawner = ChildProcessSpawner.make((command) => {
+      if (
+        ChildProcess.isStandardCommand(command) &&
+        command.args[0] === "--version" &&
+        command.command.endsWith("codex")
+      ) {
+        observedForceKillAfter.push(command.options.forceKillAfter);
+        return Effect.gen(function* () {
+          yield* Deferred.succeed(validateStarted, undefined);
+          yield* Effect.addFinalizer(() =>
+            Deferred.succeed(validateKilled, undefined).pipe(Effect.asVoid),
+          );
+          return ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(424242),
+            stdin: Sink.drain,
+            stdout: Stream.never,
+            stderr: Stream.empty,
+            all: Stream.empty,
+            exitCode: Effect.never,
+            exitStatus: Effect.never,
+            isRunning: Effect.succeed(true),
+            kill: () => Deferred.succeed(validateKilled, undefined).pipe(Effect.asVoid),
+            unref: Effect.succeed(Effect.void),
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+          });
+        });
+      }
+      return realSpawner.spawn(command);
+    });
+
+    const h = yield* makeHarness({
+      spawner,
+      defaultValidate: true,
+    });
+    yield* h.installation.start;
+    const settled = yield* terminalState(h.installation).pipe(Effect.forkChild);
+    yield* Deferred.await(validateStarted);
+    yield* TestClock.adjust("5 seconds");
+    yield* Deferred.await(validateKilled);
+
+    const state = yield* Fiber.join(settled);
+    expect(state.phase).toBe("failed");
+    expect(state.message).toContain("timed out");
+    expect(observedForceKillAfter).toEqual(["2 seconds"]);
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

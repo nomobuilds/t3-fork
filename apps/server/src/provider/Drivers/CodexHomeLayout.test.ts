@@ -81,6 +81,10 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
             path.join(sharedHome, "models_cache.json"),
             '{"models":["shared"]}\n',
           );
+          yield* writeTextFile(
+            path.join(sharedHome, "models_cache.t3_code.json"),
+            '{"models":["partitioned"]}\n',
+          );
           yield* writeTextFile(path.join(sharedHome, "auth.json"), '{"shared":true}\n');
           yield* writeTextFile(path.join(sharedHome, "auth.lock"), "");
           yield* fileSystem.makeDirectory(shadowHome, { recursive: true });
@@ -89,6 +93,10 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           yield* fileSystem.symlink(
             path.join(sharedHome, "models_cache.json"),
             path.join(shadowHome, "models_cache.json"),
+          );
+          yield* fileSystem.symlink(
+            path.join(sharedHome, "models_cache.t3_code.json"),
+            path.join(shadowHome, "models_cache.t3_code.json"),
           );
 
           const layout = yield* resolveCodexHomeLayout(
@@ -108,6 +116,9 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           const modelsCacheExists = yield* fileSystem.exists(
             path.join(shadowHome, "models_cache.json"),
           );
+          const partitionedModelsCacheExists = yield* fileSystem.exists(
+            path.join(shadowHome, "models_cache.t3_code.json"),
+          );
           const authLinkResult = yield* fileSystem
             .readLink(path.join(shadowHome, "auth.json"))
             .pipe(Effect.result);
@@ -120,6 +131,7 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           expect(configTarget).toBe(path.join(sharedHome, "config.toml"));
           expect(mcpOauthLocksTarget).toBe(path.join(sharedHome, "mcp-oauth-locks"));
           expect(modelsCacheExists).toBe(false);
+          expect(partitionedModelsCacheExists).toBe(false);
           expect(authLinkResult._tag).toBe("Failure");
           expect(authContents).toContain("shadow");
           expect(authLockLinkResult._tag).toBe("Failure");
