@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- contained reads and writes open with O_NOFOLLOW and O_NONBLOCK, which Effect's FileSystem cannot pass
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 
@@ -13,6 +14,7 @@ import type {
 } from "@t3tools/contracts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { isNetworkPath } from "@t3tools/shared/path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -119,7 +121,13 @@ export class WorkspaceBinaryFileError extends Schema.TaggedError<WorkspaceBinary
   }
 }
 
+export class WorkspaceFileChangedError extends Schema.TaggedError<WorkspaceFileChangedError>()(
+  "WorkspaceFileChangedError",
+  { resolvedPath: Schema.String },
+) {}
+
 export const WorkspaceFileSystemError = Schema.Union([
+  WorkspaceFileChangedError,
   WorkspaceFileSystemOperationError,
   WorkspaceFilePathEscapeError,
   WorkspacePathNotFileError,
@@ -168,6 +176,62 @@ async function startsWithUtf8Bom(filePath: string): Promise<boolean> {
     return bytesRead === 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf;
   } catch {
     return false;
+  } finally {
+    await handle.close();
+  }
+}
+
+// Compare and write through the same handle. Opening with O_TRUNC or O_CREAT here would
+// destroy the competing edit (or undo a deletion) before we could report the conflict.
+async function saveEditedFile(path: string, contents: string, expectedContentHash: string) {
+  const handle = await NodeFSP.open(
+    path,
+    NodeFS.constants.O_RDWR |
+      (NodeFS.constants.O_NOFOLLOW ?? 0) |
+      (NodeFS.constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > PROJECT_READ_FILE_MAX_BYTES) return false;
+    // Positional reads leave the write offset at zero. Treat a short read as a change.
+    const bytes = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) return false;
+      offset += bytesRead;
+    }
+    // The editor sees decoded text without its leading UTF-8 BOM.
+    const bom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+    const next = Buffer.from(
+      bom && !contents.startsWith(UTF8_BOM) ? UTF8_BOM + contents : contents,
+    );
+    // An earlier save may have reached disk but lost its reply.
+    const alreadySaved = bytes.equals(next);
+    if (
+      !alreadySaved &&
+      NodeCrypto.hash("sha256", bom ? bytes.subarray(3) : bytes) !== expectedContentHash
+    ) {
+      return false;
+    }
+    const current = await NodeFSP.lstat(path);
+    if (
+      current.dev !== stat.dev ||
+      current.ino !== stat.ino ||
+      current.size !== stat.size ||
+      current.ctimeMs !== stat.ctimeMs
+    ) {
+      return false;
+    }
+    if (alreadySaved) return true;
+    await handle.writeFile(next);
+    if (next.length < stat.size) await handle.truncate(next.length);
+    // An editor can replace the path by renaming a new file over the open one.
+    // Don't acknowledge a write to a file that no longer occupies this path.
+    const installed = await NodeFSP.lstat(path);
+    return (
+      installed.dev === stat.dev && installed.ino === stat.ino && installed.size === next.length
+    );
   } finally {
     await handle.close();
   }
@@ -638,12 +702,41 @@ export const make = Effect.gen(function* () {
     return { relativePath: target.relativePath, realTargetPath };
   });
 
+  // Two editor clients saving the same revision must not both pass the comparison.
+  const writes = yield* KeyedLock.make<string>();
   const writeFile: WorkspaceFileSystem["Service"]["writeFile"] = Effect.fn(
     "WorkspaceFileSystem.writeFile",
   )(function* (input) {
     yield* knownWorkspaces.assertContains(input.cwd);
     const target = yield* resolveWriteTarget(input);
+    return yield* writes.withLock(target.realTargetPath, writeResolvedFile(input, target));
+  });
+
+  const writeResolvedFile = Effect.fn("WorkspaceFileSystem.writeResolvedFile")(function* (
+    input: ProjectWriteFileInput,
+    target: { relativePath: string; realTargetPath: string },
+  ) {
     const realTargetPath = target.realTargetPath;
+    const expected = input.expectedContentHash;
+    if (expected !== undefined) {
+      const conflict = new WorkspaceFileChangedError({ resolvedPath: realTargetPath });
+      const saved = yield* Effect.tryPromise({
+        try: () => saveEditedFile(realTargetPath, input.contents, expected),
+        catch: (cause) =>
+          ["ENOENT", "EISDIR", "ENOTDIR"].includes((cause as NodeJS.ErrnoException).code ?? "")
+            ? conflict
+            : new WorkspaceFileSystemOperationError({
+                workspaceRoot: input.cwd,
+                relativePath: input.relativePath,
+                resolvedPath: realTargetPath,
+                operationPath: realTargetPath,
+                operation: "write-file",
+                cause,
+              }),
+      }).pipe(Effect.uninterruptible);
+      if (!saved) return yield* conflict;
+      return { relativePath: target.relativePath };
+    }
     const replacesFile = yield* fileSystem
       .exists(realTargetPath)
       .pipe(Effect.orElseSucceed(() => false));

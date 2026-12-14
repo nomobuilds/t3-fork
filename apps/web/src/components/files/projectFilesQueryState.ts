@@ -20,6 +20,8 @@ import { projectEnvironment } from "~/state/projects";
 import { useProjectPathSearch } from "~/state/queries";
 import { revisionedQuery } from "@t3tools/client-runtime/state/revisionedQuery";
 
+import { fileContentHash } from "./fileContentRevision";
+
 const EMPTY_PROJECT_FILE_PATH = "";
 const EMPTY_PROJECT_ENTRIES_QUERY_ATOM = Atom.make(
   AsyncResult.initial<ProjectListEntriesResult, never>(false),
@@ -54,6 +56,7 @@ interface ProjectQueryState<A> {
 interface ProjectFileQueryState extends ProjectQueryState<ProjectReadFileResult> {
   readonly readError: ProjectReadFileError | null;
   readonly isNotFile: boolean;
+  readonly hasConflict: boolean;
   readonly isFile: boolean;
 }
 
@@ -88,13 +91,18 @@ export function setProjectFileQueryData(
   cwd: string,
   relativePath: string,
   contents: string,
+  baseContents: string,
 ): void {
   const atom = optimisticFileAtom(environmentId, cwd, relativePath);
+  const prior = appAtomRegistry.get(atom);
+  const draft = prior && !prior.saved ? prior : null;
   if (!unsavedFileMounts.has(atom)) {
     unsavedFileMounts.set(atom, appAtomRegistry.mount(atom));
   }
   appAtomRegistry.set(atom, {
     saved: false,
+    expectedContentHash: draft?.expectedContentHash ?? fileContentHash(baseContents),
+    conflict: draft?.conflict === true,
     data: {
       relativePath,
       contents,
@@ -128,9 +136,19 @@ export function getUnsavedProjectFileQueryData(
   environmentId: EnvironmentId,
   cwd: string,
   relativePath: string,
-): ProjectReadFileResult | null {
-  const optimistic = appAtomRegistry.get(optimisticFileAtom(environmentId, cwd, relativePath));
-  return !optimistic?.saved ? (optimistic?.data ?? null) : null;
+) {
+  const draft = appAtomRegistry.get(optimisticFileAtom(environmentId, cwd, relativePath));
+  return draft && !draft.saved ? draft : null;
+}
+
+export function markProjectFileConflict(
+  environmentId: EnvironmentId,
+  cwd: string,
+  relativePath: string,
+) {
+  const atom = optimisticFileAtom(environmentId, cwd, relativePath);
+  const draft = appAtomRegistry.get(atom);
+  if (draft && !draft.saved) appAtomRegistry.set(atom, { ...draft, conflict: true });
 }
 
 export function confirmProjectFileQueryData(
@@ -141,11 +159,19 @@ export function confirmProjectFileQueryData(
 ): boolean {
   const atom = optimisticFileAtom(environmentId, cwd, relativePath);
   const optimisticFile = appAtomRegistry.get(atom);
-  if (optimisticFile?.data.contents !== contents) return false;
+  if (!optimisticFile || optimisticFile.saved) return false;
+  if (optimisticFile.data.contents !== contents) {
+    // A newer keystroke is queued. Its base is now the write that just reached disk.
+    appAtomRegistry.set(atom, {
+      ...optimisticFile,
+      expectedContentHash: fileContentHash(contents),
+    });
+    return false;
+  }
 
   const queryAtom = getProjectFileQueryAtom(environmentId, cwd, relativePath);
   appAtomRegistry.set(atom, {
-    ...optimisticFile,
+    data: optimisticFile.data,
     saved: true,
     confirmingQuery: queryAtom,
   });
@@ -286,6 +312,7 @@ export function useProjectFileQuery(
           : (fileAccess.error ?? resolve(msg("This connection cannot read host files."))),
     isPending: isQueryEnabled && (fileAccess.isPending || result.waiting),
     readError,
+    hasConflict: optimisticFile?.saved === false && optimisticFile.conflict === true,
     isNotFile,
     // A folder error overrides cached contents retained across failed refreshes.
     isFile: !isNotFile && (data !== null || readError?.failure === "binary_file"),

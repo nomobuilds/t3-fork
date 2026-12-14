@@ -12,8 +12,13 @@ import {
 import { msg, T, useGT, useMessages, Var, plural, part } from "gt-react";
 import { m, type MessageResolver } from "~/i18n/messages";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
-import { namedClipboardTarget, useCopyToClipboard } from "~/hooks/useCopyToClipboard";
+import {
+  namedClipboardTarget,
+  useCopyToClipboard,
+  writeTextToClipboard,
+} from "~/hooks/useCopyToClipboard";
 import { Spinner } from "~/components/ui/spinner";
+import { Button } from "~/components/ui/button";
 import {
   type AssetResource,
   AuthPreviewOperateScope,
@@ -165,6 +170,7 @@ import { setMarkdownTaskChecked } from "@t3tools/shared/markdownTaskEdits";
 import { changeFileSaveSession, useFileSaveSession } from "./fileSaveSessions";
 import { revisionedQuery } from "@t3tools/client-runtime/state/revisionedQuery";
 import {
+  clearProjectFileQueryData,
   getOptimisticProjectFileQueryData,
   getProjectFileContents,
   getProjectFileQueryAtom,
@@ -1068,7 +1074,7 @@ function EditableFileSurface({
     }
     if (file.contents === getProjectFileContents(environmentId, cwd, relativePath)) return;
     setEditedContents(file.contents);
-    setProjectFileQueryData(environmentId, cwd, relativePath, file.contents);
+    setProjectFileQueryData(environmentId, cwd, relativePath, file.contents, contents);
     changeFileSaveSession(saveTarget, file.contents);
     if (!nextLineAnnotations) return;
     const remapped = remapFileCommentAnnotations(nextLineAnnotations);
@@ -1423,7 +1429,7 @@ function RenderedMarkdownSurface({
           getOptimisticProjectFileQueryData(environmentId, cwd, relativePath)?.contents ?? contents;
         const nextContents = setMarkdownTaskChecked(currentContents, markerOffset, checked);
         if (nextContents === currentContents) return;
-        setProjectFileQueryData(environmentId, cwd, relativePath, nextContents);
+        setProjectFileQueryData(environmentId, cwd, relativePath, nextContents, currentContents);
         changeFileSaveSession(saveTarget, nextContents);
       };
 
@@ -1704,6 +1710,26 @@ function FilePreviewPanelContent({
         description: error.message,
       }),
   });
+  const reloadConflict = async () => {
+    if (!relativePath || !file.hasConflict || !file.data) return;
+    const draft = file.data;
+    try {
+      if (
+        draft.contents &&
+        !(await writeTextToClipboard(draft.contents, namedClipboardTarget(relativePath)))
+      ) {
+        return;
+      }
+    } catch {
+      toastManager.add({ type: "error", title: gt`Could not copy file` });
+      return;
+    }
+    // A new edit while the clipboard was busy must not be discarded.
+    if (getOptimisticProjectFileQueryData(environmentId, cwd, relativePath) !== draft) return;
+    clearProjectFileQueryData(environmentId, cwd, relativePath);
+    handlePendingChange(relativePath, false);
+    file.refresh();
+  };
   const isCopied = hasCopied && copiedPath === previewPath;
   const contentFocusRef = useRef<HTMLDivElement>(null);
   const fileEditorRef = useRef<FileEditor | null>(null);
@@ -2004,6 +2030,23 @@ function FilePreviewPanelContent({
               <FolderTree className="size-3.5" />
             </FileSurfaceAction>
           ) : null}
+        </div>
+      ) : null}
+      {relativePath && !attachment && file.hasConflict && file.data ? (
+        <div
+          role="status"
+          className="flex shrink-0 flex-wrap items-center gap-2 border-b border-warning/20 bg-warning-surface px-3 py-2 text-xs text-warning-foreground"
+        >
+          <span className="min-w-0 flex-1">
+            <T>File changed on disk. Autosave paused. Your draft is still here.</T>
+          </span>
+          <Button size="xs" variant="outline" onClick={() => void reloadConflict()}>
+            {file.data.contents ? (
+              <T>Copy draft and reload</T>
+            ) : (
+              <T>Load the file and drop my changes</T>
+            )}
+          </Button>
         </div>
       ) : null}
       {relativePath && !attachment && !isHostFile && !canWriteFiles && !fileAccess.isPending ? (

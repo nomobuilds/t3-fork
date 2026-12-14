@@ -1,11 +1,16 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { AuthFilesystemWriteScope, type EnvironmentId } from "@t3tools/contracts";
+import {
+  AuthFilesystemWriteScope,
+  type EnvironmentId,
+  ProjectWriteFileError,
+} from "@t3tools/contracts";
 import {
   type AtomCommandResult,
   isAtomCommandInterrupted,
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import * as Schema from "effect/Schema";
 import { msg } from "gt-react";
 import { useEffect } from "react";
 
@@ -20,6 +25,7 @@ import { FileSaveCoordinator } from "./fileSaveCoordinator";
 import {
   confirmProjectFileQueryData,
   getUnsavedProjectFileQueryData,
+  markProjectFileConflict,
 } from "./projectFilesQueryState";
 
 export interface FileSaveTarget {
@@ -40,6 +46,7 @@ export interface FileSaveSessionDeps {
     contents: string,
   ) => Promise<AtomCommandResult<unknown, unknown>>;
   readonly confirm: (target: FileSaveTarget, contents: string) => boolean;
+  readonly markConflict: (target: FileSaveTarget) => void;
   /**
    * Shows a failed write until the user or a timeout dismisses it, then calls `onDismissed`.
    * Returns a function that dismisses it early.
@@ -99,6 +106,11 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
       },
       // One visible error per file: a draft that keeps failing while the user types does not stack errors.
       onFailed: (result) => {
+        if (isFileConflict(result)) {
+          deps.markConflict(target);
+          // An open editor already shows the conflict and its recovery action.
+          if (session.leases > 0) return;
+        }
         if (visibleFailures.has(key)) return;
         const dismiss = deps.reportFailure(target, result, () => {
           if (visibleFailures.get(key) === dismiss) visibleFailures.delete(key);
@@ -171,9 +183,24 @@ function fileSaveKey({ environmentId, cwd, relativePath }: FileSaveTarget): stri
   return `${environmentId}\u0000${cwd}\u0000${relativePath}`;
 }
 
+const isProjectWriteFileError = Schema.is(ProjectWriteFileError);
+
+function isFileConflict(result: AtomCommandResult<unknown, unknown>) {
+  if (result._tag !== "Failure") return false;
+  const error = squashAtomCommandFailure(result);
+  return isProjectWriteFileError(error) && error.failure === "file_changed";
+}
+
 const fileSaveSessions = createFileSaveSessions({
   debounceMs: 500,
-  canPersist: ({ environmentId }) => readEnvironmentScope(environmentId, AuthFilesystemWriteScope),
+  canPersist: ({ environmentId, cwd, relativePath }) => {
+    const draft = getUnsavedProjectFileQueryData(environmentId, cwd, relativePath);
+    return (
+      draft !== null &&
+      !draft.conflict &&
+      readEnvironmentScope(environmentId, AuthFilesystemWriteScope)
+    );
+  },
   subscribeWritable: ({ environmentId }, onWritable) => {
     let writable = readEnvironmentScope(environmentId, AuthFilesystemWriteScope);
     return appAtomRegistry.subscribe(
@@ -185,14 +212,19 @@ const fileSaveSessions = createFileSaveSessions({
       },
     );
   },
-  persist: ({ environmentId, cwd, relativePath }, contents) =>
-    runAtomCommand(appAtomRegistry, projectEnvironment.writeFile, {
+  persist: ({ environmentId, cwd, relativePath }, contents) => {
+    // canPersist checked the same overlay immediately before this call.
+    const draft = getUnsavedProjectFileQueryData(environmentId, cwd, relativePath)!;
+    return runAtomCommand(appAtomRegistry, projectEnvironment.writeFile, {
       environmentId,
-      input: { cwd, relativePath, contents },
-    }),
+      input: { cwd, relativePath, contents, expectedContentHash: draft.expectedContentHash },
+    });
+  },
+  markConflict: ({ environmentId, cwd, relativePath }) =>
+    markProjectFileConflict(environmentId, cwd, relativePath),
   confirm: ({ environmentId, cwd, relativePath }, contents) =>
     confirmProjectFileQueryData(environmentId, cwd, relativePath, contents),
-  reportFailure: (_target, result, onDismissed) => {
+  reportFailure: (target, result, onDismissed) => {
     const reason =
       result._tag === "Failure" && !isAtomCommandInterrupted(result)
         ? thrownErrorMessage(squashAtomCommandFailure(result), m)
@@ -200,13 +232,17 @@ const fileSaveSessions = createFileSaveSessions({
     const toastId = toastManager.add({
       type: "error",
       title: m(msg("Could not save file")),
-      description: reason ?? m(msg("Please try again.")),
+      description: isFileConflict(result)
+        ? m(
+            msg`The file ${{ path: target.relativePath }} changed on disk. Reopen it to recover your draft.`,
+          )
+        : (reason ?? m(msg("Please try again."))),
       onRemove: onDismissed,
     });
     return () => toastManager.close(toastId);
   },
   readUnsaved: ({ environmentId, cwd, relativePath }) =>
-    getUnsavedProjectFileQueryData(environmentId, cwd, relativePath)?.contents ?? null,
+    getUnsavedProjectFileQueryData(environmentId, cwd, relativePath)?.data.contents ?? null,
 });
 
 /** Holds the file's save session while the surface is mounted; the last surface to leave flushes. */

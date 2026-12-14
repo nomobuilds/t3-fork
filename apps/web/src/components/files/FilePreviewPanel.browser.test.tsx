@@ -168,12 +168,20 @@ vi.mock(import("./projectFilesQueryState"), async (original) => ({
     error: null,
     isPending: false,
     readError: state.readError,
+    hasConflict: false,
     isNotFile: false,
     isFile: true,
     refresh: state.fileRefresh,
   }),
   getOptimisticProjectFileQueryData: () => state.optimistic,
-  getUnsavedProjectFileQueryData: () => null,
+  getUnsavedProjectFileQueryData: () =>
+    state.optimistic
+      ? {
+          data: state.optimistic,
+          saved: false as const,
+          expectedContentHash: fileContentHash(state.file?.contents ?? ""),
+        }
+      : null,
   setProjectFileQueryData: (
     _environmentId: EnvironmentId,
     _cwd: string,
@@ -188,6 +196,7 @@ vi.mock(import("./projectFilesQueryState"), async (original) => ({
 import { __resetClientSettingsPersistenceForTests } from "~/hooks/useSettings";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import FilePreviewPanel from "./FilePreviewPanel";
+import { fileContentHash } from "./fileContentRevision";
 
 const environmentId = EnvironmentId.make("markdown-preview-test");
 const threadRef = { environmentId, threadId: ThreadId.make("thread") };
@@ -698,6 +707,7 @@ describe("rendered Markdown task saves", () => {
       input: {
         cwd: "/workspace",
         relativePath: "tasks.md",
+        expectedContentHash: fileContentHash("- [ ] Keep the rest of this file\n"),
         contents: "- [x] Keep the rest of this file\n",
       },
     });

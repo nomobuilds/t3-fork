@@ -42,7 +42,12 @@ export type {
 export type OptimisticProjectFile = {
   readonly data: ProjectReadFileResult;
 } & (
-  | { readonly saved: false }
+  | {
+      readonly saved: false;
+      /** The text the edit started from, advanced only by a confirmed save. */
+      readonly expectedContentHash: string;
+      readonly conflict?: boolean;
+    }
   | {
       readonly saved: true;
       /** Only this query's next successful answer can replace the saved contents. */

@@ -36,6 +36,7 @@ function setup() {
         state.onWritable = state.onWritable.filter((listener) => listener !== onWritable);
       };
     },
+    markConflict: vi.fn(),
     persist,
     confirm,
     reportFailure,

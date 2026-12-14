@@ -5,7 +5,9 @@ import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it, describe, expect } from "@effect/vitest";
+import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
+import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -440,6 +442,50 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           .pipe(Effect.flip);
 
         expect(error).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+      }),
+    );
+
+    it.effect("only one editor can replace a file from the same starting revision", () =>
+      Effect.gen(function* () {
+        const workspace = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        const relativePath = "draft.md";
+        const file = path.join(cwd, relativePath);
+        const original = "the original text";
+        yield* writeTextFile(cwd, relativePath, "\uFEFF" + original);
+        const digest = yield* Digest.Digest;
+        const expectedContentHash = Hex.encode(
+          yield* digest.digest(Digest.sha256, new TextEncoder().encode(original)),
+        );
+        const save = (contents: string) =>
+          workspace.writeFile({
+            cwd,
+            relativePath,
+            contents,
+            expectedContentHash,
+          });
+
+        const drafts = ["left", "right"];
+        const results = yield* Effect.forEach(drafts, (text) => Effect.result(save(text)), {
+          concurrency: "unbounded",
+        });
+        expect(results.map((r) => r._tag).sort()).toEqual(["Failure", "Success"]);
+        const failed = results.find((r) => r._tag === "Failure");
+        expect(failed?.failure).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFileChangedError);
+        const winner = drafts[results.findIndex((r) => r._tag === "Success")]!;
+        // A lost reply can retry the winning save without losing the BOM or restoring the tail.
+        yield* save(winner);
+        expect([...(yield* fs.readFile(file))]).toEqual([
+          ...new TextEncoder().encode("\uFEFF" + winner),
+        ]);
+
+        yield* fs.remove(file);
+        expect(yield* Effect.flip(save("late"))).toBeInstanceOf(
+          WorkspaceFileSystem.WorkspaceFileChangedError,
+        );
+        expect(yield* fs.exists(file)).toBe(false);
       }),
     );
 
