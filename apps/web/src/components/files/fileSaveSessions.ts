@@ -11,11 +11,10 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import * as Schema from "effect/Schema";
-import { msg } from "gt-react";
+import { getMessages, msg } from "gt-react";
 import { useEffect } from "react";
 
 import { toastManager } from "~/components/ui/toast";
-import { m } from "~/i18n/messages";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { projectEnvironment } from "~/state/projects";
@@ -202,15 +201,17 @@ const fileSaveSessions = createFileSaveSessions({
     );
   },
   subscribeWritable: ({ environmentId }, onWritable) => {
-    let writable = readEnvironmentScope(environmentId, AuthFilesystemWriteScope);
-    return appAtomRegistry.subscribe(
-      environmentSession.sessionStateAtom(environmentId),
-      (state) => {
-        const next = sessionHasScope(state, AuthFilesystemWriteScope);
-        if (next && !writable) onWritable();
-        writable = next;
-      },
-    );
+    const sessionStateAtom = environmentSession.sessionStateAtom(environmentId);
+    // A dropped connection keeps the stale grant while waiting, and reconnecting
+    // resolves the same grant, so only a settled grant counts as regained access.
+    const settledWritable = (state: Parameters<typeof sessionHasScope>[0]) =>
+      !state.waiting && sessionHasScope(state, AuthFilesystemWriteScope);
+    let writable = settledWritable(appAtomRegistry.get(sessionStateAtom));
+    return appAtomRegistry.subscribe(sessionStateAtom, (state) => {
+      const next = settledWritable(state);
+      if (next && !writable) onWritable();
+      writable = next;
+    });
   },
   persist: ({ environmentId, cwd, relativePath }, contents) => {
     // canPersist checked the same overlay immediately before this call.
@@ -225,21 +226,30 @@ const fileSaveSessions = createFileSaveSessions({
   confirm: ({ environmentId, cwd, relativePath }, contents) =>
     confirmProjectFileQueryData(environmentId, cwd, relativePath, contents),
   reportFailure: (target, result, onDismissed) => {
-    const reason =
-      result._tag === "Failure" && !isAtomCommandInterrupted(result)
-        ? thrownErrorMessage(squashAtomCommandFailure(result), m)
-        : null;
-    const toastId = toastManager.add({
-      type: "error",
-      title: m(msg("Could not save file")),
-      description: isFileConflict(result)
-        ? m(
-            msg`The file ${{ path: target.relativePath }} changed on disk. Reopen it to recover your draft.`,
-          )
-        : (reason ?? m(msg("Please try again."))),
-      onRemove: onDismissed,
+    let closed = false;
+    let dismiss: (() => void) | undefined;
+    void getMessages().then((m) => {
+      if (closed) return;
+      const reason =
+        result._tag === "Failure" && !isAtomCommandInterrupted(result)
+          ? thrownErrorMessage(squashAtomCommandFailure(result), m)
+          : null;
+      const toastId = toastManager.add({
+        type: "error",
+        title: m(msg("Could not save file")),
+        description: isFileConflict(result)
+          ? m(
+              msg`The file ${{ path: target.relativePath }} changed on disk. Reopen it to recover your draft.`,
+            )
+          : (reason ?? m(msg("Please try again."))),
+        onRemove: onDismissed,
+      });
+      dismiss = () => toastManager.close(toastId);
     });
-    return () => toastManager.close(toastId);
+    return () => {
+      closed = true;
+      dismiss?.();
+    };
   },
   readUnsaved: ({ environmentId, cwd, relativePath }) =>
     getUnsavedProjectFileQueryData(environmentId, cwd, relativePath)?.data.contents ?? null,
