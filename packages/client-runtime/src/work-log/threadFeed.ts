@@ -7,6 +7,7 @@ import {
   type TurnFoldReplyEntry,
 } from "../turnFoldReplies.ts";
 import {
+  antigravityFailureForReply,
   turnItemIsWithdrawnReply,
   turnItemIsWorkspacePreparation,
 } from "../state/turnItemPresentation.ts";
@@ -3253,7 +3254,11 @@ export function buildThreadFeed(
     mapsEqual(previous.foldedAnswerRunIdByMessageId, foldedAnswerRunIdByMessageId) &&
     setMapsEqual(previous.delegatedChildrenByRun, delegatedChildrenByRun)
   ) {
-    const firstChanged = firstChangedIndex(previous.rows, visibleTurnItems);
+    let firstChanged = firstChangedIndex(previous.rows, visibleTurnItems);
+    // A new failure can absorb a warning at the end of the cached prefix.
+    if (firstChanged > 0 && visibleTurnItems[firstChanged]?.item.type === "error") {
+      firstChanged -= 1;
+    }
     restartIndex = previous.restarts.length - 1;
     while (restartIndex >= 0 && previous.restarts[restartIndex]!.row > firstChanged) {
       restartIndex -= 1;
@@ -3280,7 +3285,10 @@ export function buildThreadFeed(
     }
   }
   for (let index = restart?.row ?? 0; index < visibleTurnItems.length; index += 1) {
-    const row: ThreadHistoryRow = visibleTurnItems[index]!;
+    const current = visibleTurnItems[index]!;
+    const failure = antigravityFailureForReply(current, visibleTurnItems[index + 1]);
+    if (failure) index += 1;
+    const row: ThreadHistoryRow = failure ?? current;
     const item = row.item;
     if (turnItemIsWorkspacePreparation(item) && !item.deferredWork && !row.workAnchorId) continue;
     if (item.type === "todo_list" || item.type === "checkpoint") continue;

@@ -41,6 +41,7 @@ import type {
 import type { ThreadRunSummary, ThreadRuntimeSummary } from "@t3tools/client-runtime/state/shell";
 import { threadRuntimeHasInterruptibleRun } from "@t3tools/client-runtime/state/thread-execution";
 import {
+  antigravityFailureForReply,
   turnItemIsWithdrawnReply,
   turnItemIsWorkspacePreparation,
 } from "@t3tools/client-runtime/state/turn-item-presentation";
@@ -650,7 +651,11 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
         : [],
     ),
   );
-  for (const row of input.visibleTurnItems) {
+  for (let index = 0; index < input.visibleTurnItems.length; index += 1) {
+    const current = input.visibleTurnItems[index]!;
+    const failure = antigravityFailureForReply(current, input.visibleTurnItems[index + 1]);
+    if (failure) index += 1;
+    const row = failure ?? current;
     const { item } = row;
     if (turnItemIsWorkspacePreparation(item) && !item.deferredWork) continue;
     if (item.type === "checkpoint") continue;
@@ -1008,6 +1013,11 @@ function canRederiveInPlace(
     item.item.type !== "user_message" &&
     item.item.type !== "assistant_message" &&
     item.item.type !== "user_input_request" &&
+    // A changed failure may absorb or reveal the preceding warning.
+    !(
+      item.item.type === "error" &&
+      (item.item.status === "failed" || previousItem.item.status === "failed")
+    ) &&
     // An app call projects two entries; in-place reuse replaces one.
     (previousItem.item.type !== "dynamic_tool" ||
       mcpAppFromToolItem(previousItem.item) === undefined) &&
@@ -1054,13 +1064,14 @@ function reuseTimelineEntries(
   ) {
     return null;
   }
-  // Answer rows can replace a message already present in the retained prefix.
+  // An answer or a terminal failure can replace a message in the retained prefix.
   if (
     appended &&
     input.visibleTurnItems
       .slice(before.visibleTurnItems.length)
       .some(
-        ({ item }) =>
+        ({ item }, index) =>
+          (index === 0 && item.type === "error" && item.status === "failed") ||
           (item.type === "user_input_request" && item.questionAnswer !== undefined) ||
           (item.type === "user_message" && item.messageId.startsWith("async-answer:")),
       )
