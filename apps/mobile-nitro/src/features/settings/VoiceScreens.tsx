@@ -1,4 +1,4 @@
-import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { connectionCatalogDisplayUrl } from "@t3tools/client-runtime/connection";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
@@ -34,7 +34,7 @@ import { cloudSpeechDisclosure } from "@t3tools/shared/speechCopy";
 import { AsyncResult } from "effect/reactivity";
 import * as Schema from "effect/Schema";
 import { msg, part, plural, type Msg } from "gt-i18n";
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import { Platform } from "nitro-ui-core";
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
 import { Text, TextInput, View } from "nitro-ui-renderer";
@@ -358,6 +358,18 @@ function languageLabel(code: string, locale: string) {
 const deviceSpeechLanguage = () =>
   new Intl.DateTimeFormat().resolvedOptions().locale.split("-")[0]!.toLowerCase();
 
+function useVoiceModelPolling(modelsAtom: ReturnType<typeof voiceModelsAtom>, polling: boolean) {
+  const registry = useContext(RegistryContext);
+  // Both Voice screens can poll the same environment. Refresh interrupts an in-flight read.
+  useEffect(() => {
+    if (!polling) return;
+    const timer = setInterval(() => {
+      if (!registry.get(modelsAtom).waiting) registry.refresh(modelsAtom);
+    }, 1_000);
+    return () => clearInterval(timer);
+  }, [modelsAtom, polling, registry]);
+}
+
 /** What the environment's local model will do now, with the one step it needs next. */
 function EnvironmentVoiceStatus(props: {
   readonly environmentId: EnvironmentId;
@@ -377,14 +389,7 @@ function EnvironmentVoiceStatus(props: {
   const [requested, setRequested] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const pending = models.find((model) => isDownloading(model) || model.id === requested);
-  const polling = pending !== undefined || requested !== null;
-
-  // The environment reports download progress only when asked, so poll while one runs.
-  useEffect(() => {
-    if (!polling) return;
-    const timer = setInterval(refreshModels, 1_000);
-    return () => clearInterval(timer);
-  }, [polling, refreshModels]);
+  useVoiceModelPolling(modelsAtom, pending !== undefined || requested !== null);
 
   if (!connection || !status || !status.supported) {
     return (
@@ -1457,13 +1462,7 @@ export function VoiceModelsScreen() {
   const [error, setError] = useState<string | null>(null);
   const models = AsyncResult.getOrElse(modelsResult, () => null)?.models ?? [];
   const downloading = requested || models.some(isDownloading);
-
-  // The environment reports download progress only when asked, so poll while one runs.
-  useEffect(() => {
-    if (!downloading) return;
-    const timer = setInterval(refreshModels, 1_000);
-    return () => clearInterval(timer);
-  }, [downloading, refreshModels]);
+  useVoiceModelPolling(modelsAtom, downloading);
 
   const ready = connection !== null && status?.supported === true && canManage;
   const disabled = !ready || busy !== null || downloading;

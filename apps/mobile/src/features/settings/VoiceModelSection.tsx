@@ -1,6 +1,6 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useMessages, T, useGT, useLocale, Var } from "gt-react-native";
-import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { useNavigation } from "@react-navigation/native";
 import {
   cancelEnvironmentSpeechModelDownload,
@@ -15,7 +15,7 @@ import {
 } from "@t3tools/contracts";
 import { chooseSetupSpeechModel, speechModelDownloadPercent } from "@t3tools/shared/speech";
 import { AsyncResult } from "effect/reactivity";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useContext, useEffect, useState } from "react";
 import { Platform, Text as NativeText, View } from "react-native";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 
@@ -43,6 +43,7 @@ const isDownloading = (model: EnvironmentSpeechModel) =>
 export function useVoiceModels(environmentId: EnvironmentId, label: string) {
   const m = useMessages();
   const gt = useGT();
+  const registry = useContext(RegistryContext);
   const connection = useAtomValue(voiceConnectionAtom(environmentId));
   const statusAtom = voiceSpeechStatusAtom(environmentId);
   const modelsAtom = voiceSpeechModelsAtom(environmentId);
@@ -60,9 +61,12 @@ export function useVoiceModels(environmentId: EnvironmentId, label: string) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- polls the environment's download progress while one runs
   useEffect(() => {
     if (!downloading) return;
-    const timer = setInterval(refreshModels, 1_000);
+    const timer = setInterval(() => {
+      // Refresh interrupts the current read, which may have started on another screen.
+      if (!registry.get(modelsAtom).waiting) registry.refresh(modelsAtom);
+    }, 1_000);
     return () => clearInterval(timer);
-  }, [downloading, refreshModels]);
+  }, [downloading, modelsAtom, registry]);
 
   const run = async (title: string, work: () => Promise<unknown>, downloadId?: string) => {
     if (downloadId) setRequested(downloadId);
