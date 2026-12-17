@@ -252,6 +252,41 @@ it.effect("finds the active root turn without an attempt reverse link", () =>
   }).pipe(Effect.provide(Layer.fresh(layerPersistence))),
 );
 
+it.effect("steering keeps run order when the attempt link is missing, stale or null", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const events = fixtureEvents(yield* DateTime.now);
+    const run = events.find((event) => event.type === "run.created")!;
+    const attempt = events.find((event) => event.type === "run-attempt.created")!;
+    const turn = events.find((event) => event.type === "provider-turn.updated")!;
+    for (const event of events) {
+      if (event !== attempt) yield* store.apply(event);
+    }
+    const read = store.getProviderControlContext(threadId, {
+      providerThreadId,
+      providerTurnId,
+      messageId,
+    });
+    assert.equal((yield* read).run?.id, runId, "missing attempt");
+
+    const other = RunId.make("run:unrelated");
+    yield* store.apply({
+      ...run,
+      id: EventId.make("control:unrelated-run"),
+      payload: { ...run.payload, id: other, ordinal: 2, activeAttemptId: null },
+    });
+    yield* store.apply({ ...attempt, payload: { ...attempt.payload, runId: other } });
+    assert.equal((yield* read).run?.id, runId, "stale attempt points at another run");
+
+    yield* store.apply({ ...turn, payload: { ...turn.payload, runAttemptId: null } });
+    assert.equal((yield* read).run?.id, other, "null matches only a null active attempt");
+    yield* store.apply({ ...run, payload: { ...run.payload, activeAttemptId: null } });
+    assert.equal((yield* read).run?.id, runId, "first matching ordinal wins");
+    yield* store.apply(turn);
+    assert.isUndefined((yield* read).run, "no run owns the attempt");
+  }).pipe(Effect.provide(Layer.fresh(layerPersistence))),
+);
+
 it.effect("controls and replies read only their exact durable targets", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -328,7 +363,14 @@ it.effect("controls and replies read only their exact durable targets", () =>
     const responseContext = yield* store.getRuntimeResponseContext(threadId, requestId);
     assert.equal(responseContext.request?.id, requestId);
     const target = { providerThreadId, providerTurnId, attemptId, messageId };
-    const context = yield* store.getProviderControlContext(threadId, target);
+    const context = yield* store
+      .getProviderControlContext(threadId, target)
+      .pipe(Effect.withTracer(sqlTracer));
+    const runLookup = tracedStatements.findLast((query) => query.includes("$.activeAttemptId"));
+    assert.isDefined(runLookup);
+    const runPlan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${runLookup}`);
+    assert.isTrue(runPlan.some((row) => row.detail.includes("attempt_id=?")));
+    assert.isTrue(runPlan.some((row) => row.detail.includes("run_id=?")));
     assert.equal(context.providerThread?.id, providerThreadId);
     assert.equal(context.providerTurn?.id, providerTurnId);
     assert.equal(context.attempt?.id, attemptId);

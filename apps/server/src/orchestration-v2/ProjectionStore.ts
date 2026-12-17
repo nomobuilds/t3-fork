@@ -8139,18 +8139,26 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 ? undefined
                 : yield* decodeMessagePayload(messageRows[0].payload_json);
             let run: OrchestrationV2Run | undefined;
-            if (
-              target.messageId !== undefined &&
-              providerTurn !== undefined &&
-              providerTurn.runAttemptId !== null
-            ) {
-              const rows = yield* sql<PayloadRow>`SELECT run.payload_json
-            FROM orchestration_v2_projection_run_attempts AS attempt
-            JOIN orchestration_v2_projection_runs AS run ON run.run_id = attempt.run_id
-            WHERE attempt.attempt_id = ${providerTurn.runAttemptId}
-              AND run.thread_id = ${threadId}
-              AND json_extract(run.payload_json, '$.activeAttemptId') = attempt.attempt_id`;
-              if (rows[0] !== undefined) run = yield* decodeRunPayload(rows[0].payload_json);
+            if (target.messageId !== undefined && providerTurn !== undefined) {
+              // A run can still own the attempt when its reverse link is missing or stale.
+              // COALESCE skips the ordered lookup on a hit. IS preserves null attempt matches.
+              const [row] = yield* sql<{ readonly payload_json: string | null }>`
+                SELECT COALESCE((
+                  SELECT run.payload_json
+                  FROM orchestration_v2_projection_run_attempts AS attempt
+                  JOIN orchestration_v2_projection_runs AS run
+                    ON run.run_id = attempt.run_id AND run.thread_id = attempt.thread_id
+                  WHERE attempt.attempt_id = ${providerTurn.runAttemptId}
+                    AND run.thread_id = ${threadId}
+                    AND json_extract(run.payload_json, '$.activeAttemptId') = attempt.attempt_id
+                ), (
+                  SELECT payload_json FROM orchestration_v2_projection_runs
+                  WHERE thread_id = ${threadId}
+                    AND json_extract(payload_json, '$.activeAttemptId') IS ${providerTurn.runAttemptId}
+                  ORDER BY ordinal ASC LIMIT 1
+                )) AS payload_json
+              `;
+              if (row?.payload_json != null) run = yield* decodeRunPayload(row.payload_json);
             }
             return { providerThread, providerTurn, attempt, message, run };
           }),
