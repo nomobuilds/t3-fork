@@ -18,6 +18,7 @@ import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
@@ -562,6 +563,20 @@ it.effect("reads only a run node's errors for the rejected-input check", () =>
         payload,
       });
     }
-    assert.deepEqual(yield* store.getNodeErrorItems(threadId, runId, rootNodeId), [wanted]);
+    const sql = yield* SqlClient.SqlClient;
+    const statements: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
+    const errors = yield* store.getNodeErrorItems(threadId, runId, rootNodeId).pipe(
+      Effect.provideService(Statement.CurrentTransformer, (statement) => {
+        statements.push(statement.compile());
+        return Effect.succeed(statement);
+      }),
+    );
+    assert.deepEqual(errors, [wanted]);
+    const [query, params] = statements[0]!;
+    const plan = (yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params))
+      .map((row) => row.detail)
+      .join("\n");
+    assert.include(plan, "run_id=?", plan);
+    assert.notInclude(plan, "TEMP B-TREE", plan);
   }).pipe(Effect.provide(layerDatabase)),
 );

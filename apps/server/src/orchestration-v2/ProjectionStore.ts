@@ -7380,7 +7380,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       function* (threadId, runId, nodeId) {
         const rows = yield* sql<PayloadRow>`
           SELECT payload_json FROM orchestration_v2_projection_turn_items
-          WHERE thread_id = ${threadId} AND type = 'error'
+            -- The fold index filters the run's errors in order before fetching their payloads.
+            INDEXED BY orchestration_v2_projection_turn_items_fold_run_idx
+          WHERE thread_id = ${threadId} AND type = 'error' AND inline_work_output >= 0
             AND run_id = ${runId} AND node_id IS ${nodeId}
           ORDER BY ordinal ASC, turn_item_id ASC
         `;
