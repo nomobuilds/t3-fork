@@ -9011,6 +9011,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       from: number,
       through: number,
     ) {
+      const inRange = runOrdinalBetween("item.run_id", from, through);
+      const rendersAttachment = sql`(item.payload_json LIKE '%htmlRender%'
+        OR item.payload_json LIKE ${`%${MCP_APP_OUTPUT_KEY}%`}
+        OR item.payload_json LIKE '%preview_recording_stop%')`;
+      // Even a range starting at -1 can stop at an early fork. CASE keeps SQLite from
+      // reading large outputs outside either bound. Whole threads rarely need a run lookup.
+      const renderFilter =
+        from === -1 && through === Number.MAX_SAFE_INTEGER
+          ? sql`${rendersAttachment} AND ${inRange}`
+          : sql`CASE WHEN ${inRange} THEN ${rendersAttachment} ELSE 0 END`;
       const [messages, renders, answerFiles] = yield* Effect.all([
         sql<{ id: string }>`
       SELECT DISTINCT json_extract(attachment.value, '$.id') AS id
@@ -9024,10 +9034,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       FROM orchestration_v2_projection_turn_items AS item
       WHERE item.thread_id = ${threadId}
         AND item.type = 'dynamic_tool'
-        AND (item.payload_json LIKE '%htmlRender%'
-          OR item.payload_json LIKE ${`%${MCP_APP_OUTPUT_KEY}%`}
-          OR item.payload_json LIKE '%preview_recording_stop%')
-        AND ${runOrdinalBetween("item.run_id", from, through)}
+        AND ${renderFilter}
     `,
         sql<{ id: string }>`
       SELECT DISTINCT json_extract(attachment.value, '$.id') AS id
@@ -9060,6 +9067,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       from: number,
       through: number,
     ) {
+      if (from > through) return [];
       const candidates = yield* runAttachmentIds(threadId, from, through);
       if (from <= -1 || candidates.length === 0) return candidates;
       const retained = new Set(yield* runAttachmentIds(threadId, -1, from - 1));
