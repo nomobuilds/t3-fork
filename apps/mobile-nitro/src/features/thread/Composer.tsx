@@ -636,6 +636,7 @@ export const Composer = memo(function Composer(props: {
     queuedEdit === null ? composerKey : queuedEditDraftKey(composerKey, queuedEdit.runId);
   const [draft, setDraft] = useState(() => readComposerDraft(draftKey).text);
   const draftRef = useRef(draft);
+  const shownDraftKey = useRef(draftKey);
   const selection = useRef<Selection | null>(null);
   // Changes only when the `/`, `$` or `@` word under the caret does, not on every keystroke.
   const [trigger, setTrigger] = useState<ComposerTrigger | null>(null);
@@ -741,15 +742,15 @@ export const Composer = memo(function Composer(props: {
     if (text === "") setTextSize((size) => ({ ...size, expanded: false }));
     editor.current?.setDocument({ text, selectionStart, selectionEnd }, chipsFor(text));
   };
-  // The text and the mention records it named both leave with a send.
+  // A regular send can finish after the same native editor has switched to a queued message.
   const clearDraft = () => {
-    replaceDraft("");
+    if (shownDraftKey.current === draftKey) replaceDraft("");
     clearComposerDraft(draftKey);
   };
   // Restore records before replacing the draft so chip sync resolves them instead of marking them unavailable.
   const restoreDraft = (text: string, records: ReadonlyArray<ComposerContextRecord>) => {
     restoreComposerDraft(draftKey, text, records);
-    replaceDraft(readComposerDraft(draftKey).text);
+    if (shownDraftKey.current === draftKey) replaceDraft(readComposerDraft(draftKey).text);
   };
 
   const latestMenuEdit = useRef<ComposerMenuEdit>(() => {});
@@ -783,7 +784,6 @@ export const Composer = memo(function Composer(props: {
     if (saved !== "") latestReplaceDraft.current(saved);
   }, [draftsReady, draftKey]);
   // The native editor holds its own text, so it takes the other draft's when an edit opens or ends.
-  const shownDraftKey = useRef(draftKey);
   useLayoutEffect(() => {
     if (shownDraftKey.current === draftKey) return;
     shownDraftKey.current = draftKey;
@@ -1166,7 +1166,7 @@ export const Composer = memo(function Composer(props: {
       return;
     }
     clearDraft();
-    editor.current?.blur();
+    if (shownDraftKey.current === draftKey) editor.current?.blur();
     if (sideChat) {
       const started = await startSideChat({
         source: props.threadRef,
