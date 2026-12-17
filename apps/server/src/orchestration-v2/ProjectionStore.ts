@@ -8140,10 +8140,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 : yield* decodeMessagePayload(messageRows[0].payload_json);
             let run: OrchestrationV2Run | undefined;
             if (target.messageId !== undefined && providerTurn !== undefined) {
+              // A steer records the target run on its message. The turn's active attempt
+              // still decides ownership if the message moved or either link is missing.
+              const activeRun = sql`
+                SELECT payload_json FROM orchestration_v2_projection_runs
+                WHERE thread_id = ${threadId}
+                  AND json_extract(payload_json, '$.activeAttemptId') IS ${providerTurn.runAttemptId}
+              `;
+              const linked =
+                message?.runId != null && providerTurn.runAttemptId !== null
+                  ? yield* sql<PayloadRow>`${activeRun} AND run_id = ${message.runId}`
+                  : [];
               const rows =
-                yield* sql<PayloadRow>`SELECT payload_json FROM orchestration_v2_projection_runs
-            WHERE thread_id = ${threadId} AND json_extract(payload_json, '$.activeAttemptId') IS ${providerTurn.runAttemptId}
-            ORDER BY ordinal ASC LIMIT 1`;
+                linked.length > 0
+                  ? linked
+                  : yield* sql<PayloadRow>`${activeRun} ORDER BY ordinal ASC LIMIT 1`;
               if (rows[0] !== undefined) run = yield* decodeRunPayload(rows[0].payload_json);
             }
             return { providerThread, providerTurn, attempt, message, run };
