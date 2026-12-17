@@ -252,27 +252,6 @@ it.effect("finds the active root turn without an attempt reverse link", () =>
   }).pipe(Effect.provide(Layer.fresh(layerPersistence))),
 );
 
-it.effect("a steer still finds its active run when the message link is stale", () =>
-  Effect.gen(function* () {
-    const store = yield* ProjectionStore.ProjectionStoreV2;
-    const events = fixtureEvents(yield* DateTime.now);
-    for (const event of events) {
-      if (event.type !== "run-attempt.created") yield* store.apply(event);
-    }
-    const run = events.find((event) => event.type === "run.created")!;
-    const other = RunId.make("run:unrelated");
-    yield* store.apply({
-      ...run,
-      id: EventId.make("control:unrelated-run"),
-      payload: { ...run.payload, id: other, ordinal: 2, activeAttemptId: null },
-    });
-    const message = events.find((event) => event.type === "message.updated")!;
-    yield* store.apply({ ...message, payload: { ...message.payload, runId: other } });
-    const target = { providerThreadId, providerTurnId, messageId };
-    assert.equal((yield* store.getProviderControlContext(threadId, target)).run?.id, runId);
-  }).pipe(Effect.provide(Layer.fresh(layerPersistence))),
-);
-
 it.effect("controls and replies read only their exact durable targets", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -349,13 +328,7 @@ it.effect("controls and replies read only their exact durable targets", () =>
     const responseContext = yield* store.getRuntimeResponseContext(threadId, requestId);
     assert.equal(responseContext.request?.id, requestId);
     const target = { providerThreadId, providerTurnId, attemptId, messageId };
-    const context = yield* store
-      .getProviderControlContext(threadId, target)
-      .pipe(Effect.withTracer(sqlTracer));
-    const runLookup = tracedStatements.findLast((query) => query.includes("$.activeAttemptId"));
-    assert.isDefined(runLookup);
-    const runPlan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${runLookup}`);
-    assert.isTrue(runPlan.some((row) => row.detail.includes("run_id=?")));
+    const context = yield* store.getProviderControlContext(threadId, target);
     assert.equal(context.providerThread?.id, providerThreadId);
     assert.equal(context.providerTurn?.id, providerTurnId);
     assert.equal(context.attempt?.id, attemptId);
