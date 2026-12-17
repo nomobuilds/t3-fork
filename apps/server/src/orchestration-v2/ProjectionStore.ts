@@ -6923,7 +6923,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   FROM orchestration_v2_projection_provider_sessions
                   WHERE rowid IN (
                     SELECT rowid FROM orchestration_v2_projection_provider_sessions
-                      INDEXED BY orchestration_v2_projection_provider_sessions_instance_status_idx
+                      INDEXED BY orchestration_v2_projection_provider_sessions_non_stopped_idx
                     WHERE status <> 'stopped'
                   )
                     AND (status <> 'error' OR CASE WHEN json_valid(payload_json)
@@ -12504,7 +12504,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ON binding.provider_session_id = session.provider_session_id
         WHERE session.rowid IN (
           SELECT rowid FROM orchestration_v2_projection_provider_sessions
-            INDEXED BY orchestration_v2_projection_provider_sessions_instance_status_idx
+            INDEXED BY orchestration_v2_projection_provider_sessions_non_stopped_idx
           WHERE status <> 'stopped'
         ) AND json_extract(session.payload_json,
           '$.capabilities.sessions.supportsMultipleProviderThreadsPerSession') = 0

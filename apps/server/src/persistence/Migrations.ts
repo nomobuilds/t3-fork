@@ -443,6 +443,7 @@ const migrationEntries = [
   [151, "WebhookTaskDueIndex", () => import("./Migrations/151_WebhookTaskDueIndex.ts")],
   [152, "GuestShareLookupIndex", () => import("./Migrations/152_GuestShareLookupIndex.ts")],
   [153, "RunUpdatedEventIndex", () => import("./Migrations/153_RunUpdatedEventIndex.ts")],
+  [154, "NonStoppedSessionIndex", () => import("./Migrations/154_NonStoppedSessionIndex.ts")],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

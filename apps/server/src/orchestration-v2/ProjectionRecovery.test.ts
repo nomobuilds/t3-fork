@@ -411,6 +411,7 @@ it.effect("selects unfinished recovery work without reading settled thread histo
         "nodes_live_idx",
         "runs_recovery_idx",
         "provider_threads_pending_tasks_idx",
+        "provider_sessions_non_stopped_idx",
         "subagents_settled_idx",
       ],
       ["queued-runs", [queued], "runs_recovery_idx"],

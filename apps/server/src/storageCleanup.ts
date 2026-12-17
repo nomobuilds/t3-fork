@@ -1657,7 +1657,7 @@ const make = Effect.gen(function* () {
         SELECT payload_json FROM orchestration_v2_projection_provider_sessions
         WHERE rowid IN (
           SELECT rowid FROM orchestration_v2_projection_provider_sessions
-            INDEXED BY orchestration_v2_projection_provider_sessions_instance_status_idx
+            INDEXED BY orchestration_v2_projection_provider_sessions_non_stopped_idx
           WHERE status <> 'stopped'
         )
       `.pipe(NodeSqliteClient.readOnly);
