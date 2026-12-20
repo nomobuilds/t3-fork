@@ -808,24 +808,79 @@ export function previewAnnotationFromRecord(
   };
 }
 
+const isOwnEnumerableProperty = Object.prototype.propertyIsEnumerable;
+
+function isOmittedJsonProperty(value: unknown): boolean {
+  return value === undefined || typeof value === "function" || typeof value === "symbol";
+}
+
+function isJsonNull(value: unknown): boolean {
+  return value === null || (typeof value === "number" && !Number.isFinite(value));
+}
+
+function jsonObjectEqual(left: object, right: object, skipTopLevelIdentity: boolean): boolean {
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  let leftDefinedCount = 0;
+  for (const key in leftRecord) {
+    if (!Object.hasOwn(leftRecord, key)) continue;
+    if (skipTopLevelIdentity && (key === "label" || key === "contextId")) continue;
+    const leftValue = leftRecord[key];
+    if (isOmittedJsonProperty(leftValue)) continue;
+    if (!isOwnEnumerableProperty.call(rightRecord, key)) return false;
+    const rightValue = rightRecord[key];
+    if (leftValue !== rightValue) {
+      if (isOmittedJsonProperty(rightValue) || !jsonValueEqual(leftValue, rightValue)) {
+        return false;
+      }
+    }
+    leftDefinedCount += 1;
+  }
+
+  let rightDefinedCount = 0;
+  for (const key in rightRecord) {
+    if (!Object.hasOwn(rightRecord, key)) continue;
+    if (skipTopLevelIdentity && (key === "label" || key === "contextId")) continue;
+    if (isOmittedJsonProperty(rightRecord[key])) continue;
+    rightDefinedCount += 1;
+    if (rightDefinedCount > leftDefinedCount) return false;
+  }
+
+  return leftDefinedCount === rightDefinedCount;
+}
+
+function jsonValueEqual(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (left === null || right === null || typeof left !== "object" || typeof right !== "object") {
+    return isJsonNull(left) && isJsonNull(right);
+  }
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index += 1) {
+      const leftItem: unknown = left[index];
+      const rightItem: unknown = right[index];
+      if (leftItem === rightItem) continue;
+      if (
+        !jsonValueEqual(
+          isOmittedJsonProperty(leftItem) ? null : leftItem,
+          isOmittedJsonProperty(rightItem) ? null : rightItem,
+        )
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (Array.isArray(right)) return false;
+  return jsonObjectEqual(left, right, false);
+}
+
 /** Labels are display-only; folded ids can collide, so paste deduplication compares payloads. */
 export function isSameComposerContextPayload(
   left: ComposerContextRecord,
   right: ComposerContextRecord,
 ): boolean {
+  if (left === right) return true;
   if (left.kind !== right.kind) return false;
-  const stableKey = (record: ComposerContextRecord) => {
-    const { label: _label, contextId: _contextId, ...rest } = record;
-    const sortDeep = (value: unknown): unknown => {
-      if (Array.isArray(value)) return value.map(sortDeep);
-      if (value === null || typeof value !== "object") return value;
-      return Object.fromEntries(
-        Object.entries(value)
-          .toSorted(([leftKey], [rightKey]) => leftKey.localeCompare(rightKey))
-          .map(([key, nested]) => [key, sortDeep(nested)]),
-      );
-    };
-    return JSON.stringify(sortDeep(rest));
-  };
-  return stableKey(left) === stableKey(right);
+  return jsonObjectEqual(left, right, true);
 }
